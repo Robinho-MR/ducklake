@@ -83,8 +83,7 @@ std::string ToDuckLakeType(const LogicalType &type) {
 	case LogicalTypeId::DOUBLE:
 		return "float64";
 	case LogicalTypeId::DECIMAL:
-		return "decimal(" + std::to_string(type.GetDecimalWidth()) + "," + std::to_string(type.GetDecimalScale()) +
-		       ")";
+		return "decimal(" + std::to_string(type.GetDecimalWidth()) + "," + std::to_string(type.GetDecimalScale()) + ")";
 	case LogicalTypeId::DATE:
 		return "date";
 	case LogicalTypeId::TIME:
@@ -129,23 +128,37 @@ std::string ToDuckLakeType(const LogicalType &type) {
 }
 
 std::string FromDuckLakeType(const std::string &type) {
-	static const std::pair<const char *, const char *> TYPES[] = {
-	    {"boolean", "BOOLEAN"},          {"int8", "TINYINT"},
-	    {"int16", "SMALLINT"},           {"int32", "INTEGER"},
-	    {"int64", "BIGINT"},             {"int128", "HUGEINT"},
-	    {"uint8", "UTINYINT"},           {"uint16", "USMALLINT"},
-	    {"uint32", "UINTEGER"},          {"uint64", "UBIGINT"},
-	    {"uint128", "UHUGEINT"},         {"float32", "FLOAT"},
-	    {"float64", "DOUBLE"},           {"date", "DATE"},
-	    {"time", "TIME"},                {"time_ns", "TIME_NS"},
-	    {"timetz", "TIMETZ"},            {"timestamp", "TIMESTAMP"},
-	    {"timestamp_ms", "TIMESTAMP_MS"}, {"timestamp_ns", "TIMESTAMP_NS"},
-	    {"timestamp_s", "TIMESTAMP_S"},  {"timestamptz", "TIMESTAMPTZ"},
-	    {"timestamptz_ns", "TIMESTAMPTZ_NS"}, {"interval", "INTERVAL"},
-	    {"varchar", "VARCHAR"},          {"blob", "BLOB"},
-	    {"uuid", "UUID"},                {"json", "JSON"},
-	    {"geometry", "GEOMETRY"},        {"variant", "VARIANT"},
-	    {"null", "\"NULL\""}};
+	static const std::pair<const char *, const char *> TYPES[] = {{"boolean", "BOOLEAN"},
+	                                                              {"int8", "TINYINT"},
+	                                                              {"int16", "SMALLINT"},
+	                                                              {"int32", "INTEGER"},
+	                                                              {"int64", "BIGINT"},
+	                                                              {"int128", "HUGEINT"},
+	                                                              {"uint8", "UTINYINT"},
+	                                                              {"uint16", "USMALLINT"},
+	                                                              {"uint32", "UINTEGER"},
+	                                                              {"uint64", "UBIGINT"},
+	                                                              {"uint128", "UHUGEINT"},
+	                                                              {"float32", "FLOAT"},
+	                                                              {"float64", "DOUBLE"},
+	                                                              {"date", "DATE"},
+	                                                              {"time", "TIME"},
+	                                                              {"time_ns", "TIME_NS"},
+	                                                              {"timetz", "TIMETZ"},
+	                                                              {"timestamp", "TIMESTAMP"},
+	                                                              {"timestamp_ms", "TIMESTAMP_MS"},
+	                                                              {"timestamp_ns", "TIMESTAMP_NS"},
+	                                                              {"timestamp_s", "TIMESTAMP_S"},
+	                                                              {"timestamptz", "TIMESTAMPTZ"},
+	                                                              {"timestamptz_ns", "TIMESTAMPTZ_NS"},
+	                                                              {"interval", "INTERVAL"},
+	                                                              {"varchar", "VARCHAR"},
+	                                                              {"blob", "BLOB"},
+	                                                              {"uuid", "UUID"},
+	                                                              {"json", "JSON"},
+	                                                              {"geometry", "GEOMETRY"},
+	                                                              {"variant", "VARIANT"},
+	                                                              {"null", "\"NULL\""}};
 	auto lower = Lower(type);
 	for (auto &entry : TYPES) {
 		if (lower == entry.first) {

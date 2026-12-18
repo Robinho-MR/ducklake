@@ -4,12 +4,13 @@ namespace ducklake_v2 {
 
 namespace {
 
-//! The path of a file as stored, made absolute through the paths of its table, schema and the data path
+//! The path of a file as stored, made absolute through the paths of its table,
+//! schema and the data path
 std::string FilePathSQL(const std::string &data_path, const std::string &file) {
 	auto schema_path = "CASE WHEN s.path_is_relative IS DISTINCT FROM false THEN " + SQLString(data_path) +
 	                   " || s.path ELSE s.path END";
-	auto table_path = "CASE WHEN t.path_is_relative IS DISTINCT FROM false THEN " + schema_path +
-	                  " || t.path ELSE t.path END";
+	auto table_path =
+	    "CASE WHEN t.path_is_relative IS DISTINCT FROM false THEN " + schema_path + " || t.path ELSE t.path END";
 	return "CASE WHEN " + file + ".path_is_relative IS DISTINCT FROM false THEN " + table_path + " || " + file +
 	       ".path ELSE " + file + ".path END";
 }
@@ -39,8 +40,8 @@ void SnapshotsBindReplace(TableFunction::BindReplaceInput &input) {
 	// changes_made lists kind:value entries, which the result groups by kind
 	input.ReplaceWithQuery(database.Format(R"(
 SELECT snapshot_id, snapshot_time, schema_version,
-	(SELECT COALESCE(map_from_entries(list((k, v) ORDER BY o)), MAP {}::MAP(VARCHAR, VARCHAR[])) FROM (
-		SELECT k, min(o) AS o, list(v ORDER BY i) AS v FROM (
+	(SELECT COALESCE(map_from_entries(list((k, v) ORDER BY o ASC)), MAP {}::MAP(VARCHAR, VARCHAR[])) FROM (
+		SELECT k, min(o) AS o, list(v ORDER BY i ASC) AS v FROM (
 			SELECT i, CASE split_part(e, ':', 1)
 				WHEN 'created_schema' THEN 'schemas_created' WHEN 'dropped_schema' THEN 'schemas_dropped'
 				WHEN 'created_table' THEN 'tables_created' WHEN 'created_view' THEN 'views_created'
@@ -57,13 +58,13 @@ SELECT snapshot_id, snapshot_time, schema_version,
 		GROUP BY k)) AS changes,
 	author, commit_message, commit_extra_info
 FROM {METADATA_CATALOG}.ducklake_snapshot LEFT JOIN {METADATA_CATALOG}.ducklake_snapshot_changes USING (snapshot_id)
-ORDER BY snapshot_id)"));
+ORDER BY snapshot_id ASC)"));
 }
 
 void CurrentSnapshotBindReplace(TableFunction::BindReplaceInput &input) {
 	auto &database = DuckLakeDatabase::Find(input.GetContext(), CatalogArgument(input));
-	input.ReplaceWithQuery(
-	    database.Format("SELECT max(snapshot_id) AS id FROM {METADATA_CATALOG}.ducklake_snapshot"));
+	input.ReplaceWithQuery(database.Format("SELECT max(snapshot_id) AS id FROM "
+	                                       "{METADATA_CATALOG}.ducklake_snapshot"));
 }
 
 void TableInfoBindReplace(TableFunction::BindReplaceInput &input) {
@@ -74,7 +75,7 @@ SELECT t.table_name, t.schema_id, t.table_id, t.table_uuid,
 	(SELECT COALESCE(sum(file_size_bytes), 0)::BIGINT FROM {METADATA_CATALOG}.ducklake_data_file d WHERE d.table_id = t.table_id AND d.end_snapshot IS NULL) AS file_size_bytes,
 	(SELECT count(*) FROM {METADATA_CATALOG}.ducklake_delete_file d WHERE d.table_id = t.table_id AND d.end_snapshot IS NULL) AS delete_file_count,
 	(SELECT COALESCE(sum(file_size_bytes), 0)::BIGINT FROM {METADATA_CATALOG}.ducklake_delete_file d WHERE d.table_id = t.table_id AND d.end_snapshot IS NULL) AS delete_file_size_bytes
-FROM {METADATA_CATALOG}.ducklake_table t WHERE t.end_snapshot IS NULL ORDER BY t.table_id)"));
+FROM {METADATA_CATALOG}.ducklake_table t WHERE t.end_snapshot IS NULL ORDER BY t.table_id ASC)"));
 }
 
 void ListFilesBindReplace(TableFunction::BindReplaceInput &input) {
@@ -88,26 +89,42 @@ void ListFilesBindReplace(TableFunction::BindReplaceInput &input) {
 	if (auto version = NamedArgument(input, "snapshot_version")) {
 		snapshot = std::to_string(std::stoll(*version));
 	} else if (auto time = NamedArgument(input, "snapshot_time")) {
-		snapshot = "(SELECT max(snapshot_id) FROM {METADATA_CATALOG}.ducklake_snapshot WHERE snapshot_time <= " +
+		snapshot = "(SELECT max(snapshot_id) FROM "
+		           "{METADATA_CATALOG}.ducklake_snapshot WHERE snapshot_time <= " +
 		           SQLString(*time) + "::TIMESTAMPTZ)";
 	}
 	auto visible = [&](const std::string &alias) {
 		return " " + snapshot + " >= " + alias + ".begin_snapshot AND (" + snapshot + " < " + alias +
 		       ".end_snapshot OR " + alias + ".end_snapshot IS NULL) ";
 	};
-	input.ReplaceWithQuery(database.Format(
-	    "SELECT " + FilePathSQL(database.data_path, "d") +
-	    " AS data_file, d.file_size_bytes::UBIGINT AS data_file_size_bytes, d.footer_size::UBIGINT AS "
-	    "data_file_footer_size, NULL::BLOB AS data_file_encryption_key, CASE WHEN del.path IS NULL THEN NULL ELSE " +
-	    FilePathSQL(database.data_path, "del") +
-	    " END AS delete_file, del.file_size_bytes::UBIGINT AS delete_file_size_bytes, del.footer_size::UBIGINT AS "
-	    "delete_file_footer_size, NULL::BLOB AS delete_file_encryption_key FROM {METADATA_CATALOG}.ducklake_schema "
-	    "s JOIN {METADATA_CATALOG}.ducklake_table t ON s.schema_id = t.schema_id JOIN "
-	    "{METADATA_CATALOG}.ducklake_data_file d ON d.table_id = t.table_id LEFT JOIN (SELECT * FROM "
-	    "{METADATA_CATALOG}.ducklake_delete_file del WHERE" +
-	    visible("del") + ") del ON del.data_file_id = d.data_file_id WHERE" + visible("s") + "AND" + visible("t") +
-	    "AND" + visible("d") + "AND s.schema_name = " + SQLString(schema) +
-	    " AND t.table_name = " + SQLString(table.ToText()) + " ORDER BY d.data_file_id"));
+	input.ReplaceWithQuery(
+	    database.Format("SELECT " + FilePathSQL(database.data_path, "d") +
+	                    " AS data_file, d.file_size_bytes::UBIGINT AS data_file_size_bytes, "
+	                    "d.footer_size::UBIGINT AS "
+	                    "data_file_footer_size, NULL::BLOB AS data_file_encryption_key, CASE "
+	                    "WHEN del.path IS NULL THEN NULL ELSE " +
+	                    FilePathSQL(database.data_path, "del") +
+	                    " END AS delete_file, del.file_size_bytes::UBIGINT AS "
+	                    "delete_file_size_bytes, del.footer_size::UBIGINT AS "
+	                    "delete_file_footer_size, NULL::BLOB AS delete_file_encryption_key FROM "
+	                    "{METADATA_CATALOG}.ducklake_schema "
+	                    "s JOIN {METADATA_CATALOG}.ducklake_table t ON s.schema_id = t.schema_id "
+	                    "JOIN "
+	                    "{METADATA_CATALOG}.ducklake_data_file d ON d.table_id = t.table_id LEFT "
+	                    "JOIN (SELECT * FROM "
+	                    "{METADATA_CATALOG}.ducklake_delete_file del WHERE" +
+	                    visible("del") + ") del ON del.data_file_id = d.data_file_id WHERE" + visible("s") + "AND" +
+	                    visible("t") + "AND" + visible("d") + "AND s.schema_name = " + SQLString(schema) +
+	                    " AND t.table_name = " + SQLString(table.ToText()) + " ORDER BY d.data_file_id ASC"));
+}
+
+//! Nothing is inlined: every row is written to a data file, so there is nothing
+//! to flush
+void FlushInlinedDataBindReplace(TableFunction::BindReplaceInput &input) {
+	DuckLakeDatabase::Find(input.GetContext(), CatalogArgument(input));
+	input.ReplaceWithQuery("SELECT NULL::VARCHAR AS schema_name, NULL::VARCHAR "
+	                       "AS table_name, NULL::BIGINT AS "
+	                       "rows_flushed WHERE false");
 }
 
 void UnreachableBind(TableFunction::BindInput &) {
@@ -143,6 +160,8 @@ void RegisterFunctions(Extension &extension, Factory &factory) {
 	RegisterBindReplace(extension, factory, "ducklake_snapshots", SnapshotsBindReplace, 1);
 	RegisterBindReplace(extension, factory, "ducklake_current_snapshot", CurrentSnapshotBindReplace, 1);
 	RegisterBindReplace(extension, factory, "ducklake_table_info", TableInfoBindReplace, 1);
+	RegisterBindReplace(extension, factory, "ducklake_flush_inlined_data", FlushInlinedDataBindReplace, 1,
+	                    {"schema_name", "table_name"});
 	RegisterBindReplace(extension, factory, "ducklake_list_files", ListFilesBindReplace, 2,
 	                    {"schema", "snapshot_version", "snapshot_time"});
 }

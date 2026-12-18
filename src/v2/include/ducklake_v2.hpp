@@ -23,7 +23,8 @@ namespace ducklake_v2 {
 
 using namespace duckdb::cxx;
 
-//! The name of the database type, as ATTACH 'ducklake:...' and ATTACH ... (TYPE ducklake) resolve it
+//! The name of the database type, as ATTACH 'ducklake:...' and ATTACH ... (TYPE
+//! ducklake) resolve it
 constexpr const char *DUCKLAKE_TYPE = "ducklake";
 //! The DuckLake format version this implementation reads and writes
 constexpr const char *DUCKLAKE_VERSION = "1.0";
@@ -37,7 +38,8 @@ std::string Lower(std::string text);
 std::string GenerateUUID();
 //! The DuckLake name of a type, e.g. int32 for INTEGER, or struct for a STRUCT
 std::string ToDuckLakeType(const LogicalType &type);
-//! The DuckDB name of the DuckLake type of a leaf column, e.g. INTEGER for int32
+//! The DuckDB name of the DuckLake type of a leaf column, e.g. INTEGER for
+//! int32
 std::string FromDuckLakeType(const std::string &type);
 
 //! Runs every statement of a SQL string
@@ -54,7 +56,8 @@ std::string GetText(const Value &value);
 struct DLColumn {
 	int64_t id = 0;
 	std::string name;
-	//! The DuckLake type of the column itself: e.g. int32, or struct, list or map for a nested column
+	//! The DuckLake type of the column itself: e.g. int32, or struct, list or map
+	//! for a nested column
 	std::string type;
 	bool nulls_allowed = true;
 	std::optional<std::string> default_value;
@@ -65,7 +68,8 @@ struct DLColumn {
 	std::string DuckDBType() const;
 };
 
-//! Builds a column of a new table from its DuckDB type, numbering it and its nested fields from next_id
+//! Builds a column of a new table from its DuckDB type, numbering it and its
+//! nested fields from next_id
 DLColumn MakeColumn(const std::string &name, const LogicalType &type, int64_t &next_id);
 
 //! A data file of a table
@@ -85,7 +89,8 @@ struct DLFile {
 	std::map<std::string, std::map<std::string, std::string>> column_statistics;
 };
 
-//! A delete file the transaction wrote, holding every row deleted from a data file
+//! A delete file the transaction wrote, holding every row deleted from a data
+//! file
 struct DLNewDelete {
 	std::string path;
 	int64_t delete_count = 0;
@@ -140,7 +145,8 @@ struct DLViewState {
 	bool dropped = false;
 };
 
-//! The schemas, tables and views of a DuckLake at a snapshot, as a transaction sees them
+//! The schemas, tables and views of a DuckLake at a snapshot, as a transaction
+//! sees them
 struct DLCatalogState {
 	int64_t snapshot = -1;
 	std::vector<std::shared_ptr<DLSchemaState>> schemas;
@@ -191,7 +197,8 @@ public:
 	void AlterTable(VirtualTableEntry &table, TableAlterInput &input) override;
 
 	DuckLakeDatabase &GetDuckLakeDatabase();
-	//! The entry of a table or view state, built once per transaction (and again after an ALTER)
+	//! The entry of a table or view state, built once per transaction (and again
+	//! after an ALTER)
 	VirtualTableEntry &GetTableEntry(Context &context, const std::shared_ptr<DLTableState> &table);
 	VirtualViewEntry &GetViewEntry(const std::shared_ptr<DLViewState> &view);
 	//! Builds the entry of a table again the next time, after it changed
@@ -217,12 +224,14 @@ public:
 	void Commit(Context &context) override;
 	void Rollback(Context &context) override;
 
-	//! Runs a query on the metadata in the transaction, with {METADATA_CATALOG} replaced
+	//! Runs a query on the metadata in the transaction, with {METADATA_CATALOG}
+	//! replaced
 	std::vector<std::vector<Value>> Query(Context &context, const std::string &sql);
 	std::vector<std::vector<Value>> Query(Context &context, const std::string &sql, const std::vector<Value> &params);
 	//! The snapshot the transaction reads
 	const DLSnapshot &GetSnapshot(Context &context);
-	//! The catalog at the transaction's snapshot, with its changes; or at another snapshot, read-only
+	//! The catalog at the transaction's snapshot, with its changes; or at another
+	//! snapshot, read-only
 	DLCatalogState &GetCatalog(Context &context);
 	DLCatalogState &GetCatalogAt(Context &context, int64_t snapshot);
 	//! The snapshot an AT clause names
@@ -236,7 +245,8 @@ public:
 	DuckLakeDatabase &database;
 	bool read_only;
 	std::mutex lock;
-	//! The directory the files of a CREATE TABLE ... AS were written to, for the table it creates
+	//! The directory the files of a CREATE TABLE ... AS were written to, for the
+	//! table it creates
 	std::string pending_create_table_as_path;
 
 private:
@@ -256,6 +266,14 @@ private:
 	std::vector<std::unique_ptr<DuckLakeSchema>> graveyard;
 };
 
+//! Marks the metadata queries this thread runs
+class MetadataQueryScope {
+public:
+	MetadataQueryScope();
+	~MetadataQueryScope();
+	static bool Active();
+};
+
 //===--------------------------------------------------------------------===//
 // The database
 //===--------------------------------------------------------------------===//
@@ -269,7 +287,8 @@ public:
 	VirtualSchemaEntry &CreateSchema(SchemaCreateInput &input) override;
 	void DropSchema(VirtualSchemaEntry &schema, SchemaDropInput &input) override;
 
-	//! The query with {METADATA_CATALOG} replaced by the metadata catalog (and schema)
+	//! The query with {METADATA_CATALOG} replaced by the metadata catalog (and
+	//! schema)
 	std::string Format(const std::string &sql) const;
 	//! The DuckLake attached under a name
 	static DuckLakeDatabase &Find(Context &context, const std::string &name);
@@ -279,7 +298,8 @@ public:
 	std::string metadata_schema;
 	std::string data_path;
 	bool read_only = false;
-	//! The snapshot a read-only attach is pinned to, as an AT clause would name it
+	//! The snapshot a read-only attach is pinned to, as an AT clause would name
+	//! it
 	std::optional<std::string> pinned_version;
 	std::optional<std::string> pinned_time;
 	VirtualScanFunction scan_function;
@@ -294,7 +314,8 @@ private:
 TableFunction MakeScanFunction(Factory &factory);
 //! The `schema` option of the reader: the columns of a table by field id
 Value MakeReaderSchema(Factory &factory, const std::vector<DLColumn> &columns);
-//! Declares that an insert writes parquet files with the field ids of the columns to a directory
+//! Declares that an insert writes parquet files with the field ids of the
+//! columns to a directory
 void PlanParquetWrite(ModifyPlanInput &input, Context &context, const std::string &directory,
                       const std::vector<DLColumn> &columns);
 //! Creates a directory and its parents

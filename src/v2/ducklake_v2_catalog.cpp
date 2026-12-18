@@ -296,7 +296,8 @@ void DuckLakeSchema::PlanCreateTableAs(ModifyPlanInput &input) {
 	auto &context = input.GetContext();
 	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
 	transaction.CheckWritable("CREATE TABLE AS");
-	// the table does not exist yet: its files go to a directory of its own, which the table then takes as its path
+	// the table does not exist yet: its files go to a directory of its own, which
+	// the table then takes as its path
 	auto directory = state->path + "ducklake-" + GenerateUUID() + "/";
 	std::vector<DLColumn> columns;
 	int64_t next_id = 1;
@@ -376,14 +377,33 @@ Connection &DuckLakeTransaction::GetConnection(Context &context) {
 	return *conn;
 }
 
+//! Set while this thread runs a metadata query: a failed lookup in it lists the
+//! schemas of every catalog, and the DuckLake catalogs must not then start
+//! metadata queries of their own
+static thread_local idx_t metadata_query_depth = 0;
+
+MetadataQueryScope::MetadataQueryScope() {
+	metadata_query_depth++;
+}
+
+MetadataQueryScope::~MetadataQueryScope() {
+	metadata_query_depth--;
+}
+
+bool MetadataQueryScope::Active() {
+	return metadata_query_depth > 0;
+}
+
 std::vector<std::vector<Value>> DuckLakeTransaction::Query(Context &context, const std::string &sql) {
 	auto &connection = GetConnection(context);
+	MetadataQueryScope scope;
 	return FetchAll(connection.Execute(database.Format(sql)));
 }
 
 std::vector<std::vector<Value>> DuckLakeTransaction::Query(Context &context, const std::string &sql,
                                                            const std::vector<Value> &params) {
 	auto &connection = GetConnection(context);
+	MetadataQueryScope scope;
 	auto statement = connection.ParseSQL(database.Format(sql)).Next();
 	return FetchAll(connection.Execute(statement, params));
 }
@@ -392,11 +412,13 @@ const DLSnapshot &DuckLakeTransaction::GetSnapshot(Context &context) {
 	if (snapshot_loaded) {
 		return snapshot;
 	}
-	std::string filter = "snapshot_id = (SELECT max(snapshot_id) FROM {METADATA_CATALOG}.ducklake_snapshot)";
+	std::string filter = "snapshot_id = (SELECT max(snapshot_id) FROM "
+	                     "{METADATA_CATALOG}.ducklake_snapshot)";
 	if (database.pinned_version) {
 		filter = "snapshot_id = " + *database.pinned_version;
 	} else if (database.pinned_time) {
-		filter = "snapshot_id = (SELECT max(snapshot_id) FROM {METADATA_CATALOG}.ducklake_snapshot WHERE "
+		filter = "snapshot_id = (SELECT max(snapshot_id) FROM "
+		         "{METADATA_CATALOG}.ducklake_snapshot WHERE "
 		         "snapshot_time <= " +
 		         SQLString(*database.pinned_time) + "::TIMESTAMPTZ)";
 	}
@@ -419,13 +441,13 @@ int64_t DuckLakeTransaction::ResolveAtClause(Context &context, const AtClause &a
 	auto value = at_clause.GetValue();
 	std::vector<std::vector<Value>> rows;
 	if (unit == "version") {
-		rows = Query(context,
-		             "SELECT snapshot_id FROM {METADATA_CATALOG}.ducklake_snapshot WHERE snapshot_id = " +
-		                 std::to_string(GetInt(value)));
+		rows = Query(context, "SELECT snapshot_id FROM {METADATA_CATALOG}.ducklake_snapshot "
+		                      "WHERE snapshot_id = " +
+		                          std::to_string(GetInt(value)));
 	} else if (unit == "timestamp") {
-		rows = Query(context,
-		             "SELECT max(snapshot_id) FROM {METADATA_CATALOG}.ducklake_snapshot WHERE snapshot_time <= " +
-		                 SQLString(value.ToText()) + "::TIMESTAMPTZ HAVING count(*) > 0");
+		rows = Query(context, "SELECT max(snapshot_id) FROM {METADATA_CATALOG}.ducklake_snapshot "
+		                      "WHERE snapshot_time <= " +
+		                          SQLString(value.ToText()) + "::TIMESTAMPTZ HAVING count(*) > 0");
 	} else {
 		throw InvalidInputException("Unsupported AT clause unit - " + unit);
 	}
@@ -440,7 +462,8 @@ static std::string SnapshotFilter(int64_t snapshot) {
 	return " " + id + " >= begin_snapshot AND (" + id + " < end_snapshot OR end_snapshot IS NULL) ";
 }
 
-//! Builds the columns of a table from its column rows, children after their parents
+//! Builds the columns of a table from its column rows, children after their
+//! parents
 static std::vector<DLColumn> BuildColumns(std::vector<std::pair<int64_t, DLColumn>> &rows, int64_t parent) {
 	std::vector<DLColumn> result;
 	for (auto &row : rows) {
@@ -459,19 +482,20 @@ void DuckLakeTransaction::LoadCatalog(Context &context, DLCatalogState &state, i
 	std::map<int64_t, std::shared_ptr<DLSchemaState>> schemas;
 	for (auto &row : Query(context, "SELECT schema_id, schema_name, path, path_is_relative FROM "
 	                                "{METADATA_CATALOG}.ducklake_schema WHERE" +
-	                                    filter + "ORDER BY schema_id")) {
+	                                    filter + "ORDER BY schema_id ASC")) {
 		auto schema = std::make_shared<DLSchemaState>();
 		schema->id = GetInt(row[0]);
 		schema->name = GetText(row[1]);
 		auto path = row[2].IsNull() ? schema->name + "/" : GetText(row[2]);
-		schema->path = DirectoryPath(ResolvePath(database.data_path, path, row[3].IsNull() || GetText(row[3]) == "true"));
+		schema->path =
+		    DirectoryPath(ResolvePath(database.data_path, path, row[3].IsNull() || GetText(row[3]) == "true"));
 		schemas[schema->id] = schema;
 		state.schemas.push_back(schema);
 	}
 	std::map<int64_t, std::shared_ptr<DLTableState>> tables;
 	for (auto &row : Query(context, "SELECT table_id, table_uuid::VARCHAR, schema_id, table_name, path, "
 	                                "path_is_relative FROM {METADATA_CATALOG}.ducklake_table WHERE" +
-	                                    filter + "ORDER BY table_id")) {
+	                                    filter + "ORDER BY table_id ASC")) {
 		auto schema = schemas.find(GetInt(row[2]));
 		if (schema == schemas.end()) {
 			continue;
@@ -489,10 +513,11 @@ void DuckLakeTransaction::LoadCatalog(Context &context, DLCatalogState &state, i
 		state.tables.push_back(table);
 	}
 	std::map<int64_t, std::vector<std::pair<int64_t, DLColumn>>> column_rows;
-	for (auto &row : Query(context, "SELECT table_id, column_id, column_name, column_type, initial_default, "
+	for (auto &row : Query(context, "SELECT table_id, column_id, column_name, column_type, "
+	                                "initial_default, "
 	                                "default_value, nulls_allowed, parent_column FROM "
 	                                "{METADATA_CATALOG}.ducklake_column WHERE" +
-	                                    filter + "ORDER BY table_id, column_order")) {
+	                                    filter + "ORDER BY table_id ASC, column_order ASC")) {
 		DLColumn column;
 		column.id = GetInt(row[1]);
 		column.name = GetText(row[2]);
@@ -506,7 +531,8 @@ void DuckLakeTransaction::LoadCatalog(Context &context, DLCatalogState &state, i
 		column.nulls_allowed = row[6].IsNull() || GetText(row[6]) == "true";
 		column_rows[GetInt(row[0])].emplace_back(GetInt(row[7], -1), std::move(column));
 	}
-	for (auto &row : Query(context, "SELECT table_id, max(column_id) FROM {METADATA_CATALOG}.ducklake_column "
+	for (auto &row : Query(context, "SELECT table_id, max(column_id) FROM "
+	                                "{METADATA_CATALOG}.ducklake_column "
 	                                "GROUP BY table_id")) {
 		auto table = tables.find(GetInt(row[0]));
 		if (table != tables.end()) {
@@ -519,9 +545,16 @@ void DuckLakeTransaction::LoadCatalog(Context &context, DLCatalogState &state, i
 			table->second->columns = BuildColumns(entry.second, -1);
 		}
 	}
-	for (auto &row : Query(context, "SELECT view_id, view_uuid::VARCHAR, schema_id, view_name, sql, column_aliases "
-	                                "FROM {METADATA_CATALOG}.ducklake_view WHERE" +
-	                                    filter + "ORDER BY view_id")) {
+	std::vector<std::vector<Value>> view_rows;
+	try {
+		view_rows = Query(context, "SELECT view_id, view_uuid::VARCHAR, schema_id, "
+		                           "view_name, sql, column_aliases "
+		                           "FROM {METADATA_CATALOG}.ducklake_view WHERE" +
+		                               filter + "ORDER BY view_id ASC");
+	} catch (std::exception &ex) {
+		throw InvalidInputException(std::string("Failed to get view information from DuckLake: ") + ex.what());
+	}
+	for (auto &row : view_rows) {
 		auto schema = schemas.find(GetInt(row[2]));
 		if (schema == schemas.end()) {
 			continue;
@@ -571,15 +604,19 @@ void DuckLakeTransaction::LoadFiles(Context &context, DLTableState &table) {
 		return;
 	}
 	auto filter = SnapshotFilter(table.snapshot);
-	auto rows = Query(context,
-	                  "SELECT d.data_file_id, d.path, d.path_is_relative, d.record_count, d.file_size_bytes, "
-	                  "d.footer_size, d.row_id_start, del.delete_file_id, del.path, del.path_is_relative, "
-	                  "del.delete_count FROM (SELECT * FROM {METADATA_CATALOG}.ducklake_data_file WHERE table_id = " +
-	                      std::to_string(table.id) + " AND" + filter +
-	                      ") d LEFT JOIN (SELECT * FROM {METADATA_CATALOG}.ducklake_delete_file WHERE table_id = " +
-	                      std::to_string(table.id) + " AND" + filter +
-	                      ") del ON d.data_file_id = del.data_file_id ORDER BY d.file_order NULLS LAST, "
-	                      "d.data_file_id");
+	auto rows = Query(context, "SELECT d.data_file_id, d.path, d.path_is_relative, "
+	                           "d.record_count, d.file_size_bytes, "
+	                           "d.footer_size, d.row_id_start, del.delete_file_id, del.path, "
+	                           "del.path_is_relative, "
+	                           "del.delete_count FROM (SELECT * FROM "
+	                           "{METADATA_CATALOG}.ducklake_data_file WHERE table_id = " +
+	                               std::to_string(table.id) + " AND" + filter +
+	                               ") d LEFT JOIN (SELECT * FROM "
+	                               "{METADATA_CATALOG}.ducklake_delete_file WHERE table_id = " +
+	                               std::to_string(table.id) + " AND" + filter +
+	                               ") del ON d.data_file_id = del.data_file_id ORDER BY "
+	                               "d.file_order ASC NULLS LAST, "
+	                               "d.data_file_id ASC");
 	for (auto &row : rows) {
 		DLFile file;
 		file.id = GetInt(row[0]);
@@ -590,8 +627,7 @@ void DuckLakeTransaction::LoadFiles(Context &context, DLTableState &table) {
 		file.row_id_start = GetInt(row[6], 0);
 		if (!row[7].IsNull()) {
 			file.delete_file_id = GetInt(row[7]);
-			file.delete_path =
-			    ResolvePath(table.path, GetText(row[8]), row[9].IsNull() || GetText(row[9]) == "true");
+			file.delete_path = ResolvePath(table.path, GetText(row[8]), row[9].IsNull() || GetText(row[9]) == "true");
 			file.delete_count = GetInt(row[10], 0);
 		}
 		table.files.push_back(std::move(file));
@@ -614,8 +650,7 @@ std::vector<DLFile> DuckLakeTransaction::GetFiles(Context &context, DLTableState
 	return result;
 }
 
-DuckLakeSchema &DuckLakeTransaction::GetSchemaEntry(const std::shared_ptr<DLSchemaState> &schema,
-                                                    int64_t at_snapshot) {
+DuckLakeSchema &DuckLakeTransaction::GetSchemaEntry(const std::shared_ptr<DLSchemaState> &schema, int64_t at_snapshot) {
 	auto &entry = schema_entries[schema.get()];
 	if (!entry) {
 		entry = std::make_unique<DuckLakeSchema>(database, schema, at_snapshot);
@@ -688,15 +723,16 @@ static void WriteColumns(std::string &sql, int64_t table_id, int64_t snapshot_id
                          int64_t parent) {
 	for (idx_t i = 0; i < columns.size(); i++) {
 		auto &column = columns[i];
-		sql += "INSERT INTO {METADATA_CATALOG}.ducklake_column (column_id, begin_snapshot, end_snapshot, table_id, "
-		       "column_order, column_name, column_type, initial_default, default_value, nulls_allowed, "
+		sql += "INSERT INTO {METADATA_CATALOG}.ducklake_column (column_id, "
+		       "begin_snapshot, end_snapshot, table_id, "
+		       "column_order, column_name, column_type, initial_default, "
+		       "default_value, nulls_allowed, "
 		       "parent_column, default_value_type, default_value_dialect) VALUES (" +
-		       std::to_string(column.id) + ", " + std::to_string(snapshot_id) + ", NULL, " +
-		       std::to_string(table_id) + ", " + std::to_string(i + 1) + ", " + SQLString(column.name) + ", " +
-		       SQLString(column.type) + ", " + OptionalText(column.initial_default) + ", " +
-		       OptionalText(column.default_value) + ", " + (column.nulls_allowed ? "true" : "false") + ", " +
-		       (parent < 0 ? "NULL" : std::to_string(parent)) + ", " +
-		       (column.default_value ? "'expression'" : "NULL") + ", " +
+		       std::to_string(column.id) + ", " + std::to_string(snapshot_id) + ", NULL, " + std::to_string(table_id) +
+		       ", " + std::to_string(i + 1) + ", " + SQLString(column.name) + ", " + SQLString(column.type) + ", " +
+		       OptionalText(column.initial_default) + ", " + OptionalText(column.default_value) + ", " +
+		       (column.nulls_allowed ? "true" : "false") + ", " + (parent < 0 ? "NULL" : std::to_string(parent)) +
+		       ", " + (column.default_value ? "'expression'" : "NULL") + ", " +
 		       (column.default_value ? "'duckdb'" : "NULL") + ");\n";
 		WriteColumns(sql, table_id, snapshot_id, column.children, column.id);
 	}
@@ -796,8 +832,8 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 				       " WHERE table_id = " + table_id + " AND end_snapshot IS NULL;\n";
 			}
 			sql += "INSERT INTO {METADATA_CATALOG}.ducklake_table VALUES (" + table_id + ", " + SQLString(table->uuid) +
-			       "::UUID, " + snap + ", NULL, " + std::to_string(table->schema->id) + ", " +
-			       SQLString(table->name) + ", " + SQLString(table->stored_path) + ", true);\n";
+			       "::UUID, " + snap + ", NULL, " + std::to_string(table->schema->id) + ", " + SQLString(table->name) +
+			       ", " + SQLString(table->stored_path) + ", true);\n";
 			WriteColumns(sql, table->id, snapshot_id, table->columns, -1);
 		}
 		if (!table->new_files.empty()) {
@@ -818,8 +854,10 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 				file_size += file.file_size;
 				auto relative = file.path.rfind(table->path, 0) == 0;
 				auto stored = relative ? file.path.substr(table->path.size()) : file.path;
-				sql += "INSERT INTO {METADATA_CATALOG}.ducklake_data_file (data_file_id, table_id, begin_snapshot, "
-				       "end_snapshot, file_order, path, path_is_relative, file_format, record_count, "
+				sql += "INSERT INTO {METADATA_CATALOG}.ducklake_data_file "
+				       "(data_file_id, table_id, begin_snapshot, "
+				       "end_snapshot, file_order, path, path_is_relative, file_format, "
+				       "record_count, "
 				       "file_size_bytes, footer_size, row_id_start) VALUES (" +
 				       std::to_string(file.id) + ", " + table_id + ", " + snap + ", NULL, NULL, " + SQLString(stored) +
 				       ", " + (relative ? "true" : "false") + ", 'parquet', " + std::to_string(file.record_count) +
@@ -831,7 +869,8 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 						continue;
 					}
 					auto &values = stats.second;
-					sql += "INSERT INTO {METADATA_CATALOG}.ducklake_file_column_stats VALUES (" +
+					sql += "INSERT INTO {METADATA_CATALOG}.ducklake_file_column_stats "
+					       "VALUES (" +
 					       std::to_string(file.id) + ", " + table_id + ", " + std::to_string(column->second) + ", " +
 					       StatText(values, "column_size_bytes", false) + ", NULL, " +
 					       StatText(values, "null_count", false) + ", " + StatText(values, "min", true) + ", " +
@@ -839,7 +878,8 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 					       ", NULL);\n";
 				}
 			}
-			sql += "UPDATE {METADATA_CATALOG}.ducklake_table_stats SET record_count = record_count + " +
+			sql += "UPDATE {METADATA_CATALOG}.ducklake_table_stats SET record_count "
+			       "= record_count + " +
 			       std::to_string(record_count) + ", next_row_id = " + std::to_string(next_row_id) +
 			       ", file_size_bytes = file_size_bytes + " + std::to_string(file_size) +
 			       " WHERE table_id = " + table_id + ";\n";
@@ -859,14 +899,17 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 					throw InvalidInputException("DuckLake delete of an unknown file " + entry.first);
 				}
 				if (file->second->delete_file_id >= 0) {
-					sql += "UPDATE {METADATA_CATALOG}.ducklake_delete_file SET end_snapshot = " + snap +
-					       " WHERE delete_file_id = " + std::to_string(file->second->delete_file_id) + ";\n";
+					sql += "UPDATE {METADATA_CATALOG}.ducklake_delete_file SET "
+					       "end_snapshot = " +
+					       snap + " WHERE delete_file_id = " + std::to_string(file->second->delete_file_id) + ";\n";
 				}
 				auto &delete_file = entry.second;
 				auto relative = delete_file.path.rfind(table->path, 0) == 0;
 				auto stored = relative ? delete_file.path.substr(table->path.size()) : delete_file.path;
-				sql += "INSERT INTO {METADATA_CATALOG}.ducklake_delete_file (delete_file_id, table_id, "
-				       "begin_snapshot, end_snapshot, data_file_id, path, path_is_relative, format, delete_count, "
+				sql += "INSERT INTO {METADATA_CATALOG}.ducklake_delete_file "
+				       "(delete_file_id, table_id, "
+				       "begin_snapshot, end_snapshot, data_file_id, path, "
+				       "path_is_relative, format, delete_count, "
 				       "file_size_bytes, footer_size) VALUES (" +
 				       std::to_string(next_file_id++) + ", " + table_id + ", " + snap + ", NULL, " +
 				       std::to_string(file->second->id) + ", " + SQLString(stored) + ", " +
@@ -884,12 +927,13 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 	for (idx_t i = 0; i < changes.size(); i++) {
 		changes_made += (i == 0 ? "" : ",") + changes[i];
 	}
-	sql += "INSERT INTO {METADATA_CATALOG}.ducklake_snapshot_changes VALUES (" + snap + ", " +
-	       SQLString(changes_made) + ", NULL, NULL, NULL);\n";
+	sql += "INSERT INTO {METADATA_CATALOG}.ducklake_snapshot_changes VALUES (" + snap + ", " + SQLString(changes_made) +
+	       ", NULL, NULL, NULL);\n";
 	if (schema_changed) {
 		sql += "INSERT INTO {METADATA_CATALOG}.ducklake_schema_versions VALUES (" + snap + ", " +
 		       std::to_string(schema_version) + ", NULL);\n";
 	}
+	MetadataQueryScope scope;
 	ExecuteAll(*conn, database.Format(sql));
 }
 
@@ -927,15 +971,34 @@ void DuckLakeDatabase::Initialize(Connection &conn, VirtualCatalog::AttachInput 
 		input.SetReadOnly();
 	}
 	auto given_data_path = GetTextOption(input, "data_path");
+	// options this implementation accepts without acting on them: everything is
+	// written to data files
+	for (auto option : {"data_inlining_row_limit", "override_data_path", "write_deletion_vectors",
+	                    "automatic_migration", "busy_timeout", "metadata_parameters"}) {
+		input.GetOption(option);
+	}
+	if (auto encrypted = GetTextOption(input, "encrypted")) {
+		if (Lower(*encrypted) == "true") {
+			throw NotImplementedException("DuckLake on the stable C++ API does not support encryption yet");
+		}
+	}
+	if (auto version = GetTextOption(input, "ducklake_version")) {
+		if (*version != DUCKLAKE_VERSION) {
+			throw InvalidInputException("Unsupported ducklake_version \"" + *version + "\": this DuckLake writes " +
+			                            DUCKLAKE_VERSION + " only");
+		}
+	}
+	auto meta_type = GetTextOption(input, "meta_type");
 
 	// attach the metadata database, unless it is attached already
-	auto attached = FetchAll(conn.Execute("SELECT count(*) FROM duckdb_databases() WHERE database_name = " +
-	                                      SQLString(metadata_catalog)));
+	auto attached = FetchAll(
+	    conn.Execute("SELECT count(*) FROM duckdb_databases() WHERE database_name = " + SQLString(metadata_catalog)));
 	bool is_attached = GetInt(attached[0][0]) > 0;
 	if (!is_attached && !input.GetOption("metadata_catalog")) {
-		// a DuckLake attached before (and detached since) left its metadata database attached: use it again
-		auto by_path = FetchAll(conn.Execute("SELECT database_name FROM duckdb_databases() WHERE path = " +
-		                                     SQLString(path) + " AND NOT internal"));
+		// a DuckLake attached before (and detached since) left its metadata
+		// database attached: use it again
+		auto by_path = FetchAll(conn.Execute(
+		    "SELECT database_name FROM duckdb_databases() WHERE path = " + SQLString(path) + " AND NOT internal"));
 		if (!by_path.empty()) {
 			metadata_catalog = GetText(by_path[0][0]);
 			is_attached = true;
@@ -946,7 +1009,9 @@ void DuckLakeDatabase::Initialize(Connection &conn, VirtualCatalog::AttachInput 
 		auto colon = path.find(':');
 		bool has_type = colon != std::string::npos && colon > 1 && path.find('/') > colon;
 		std::vector<std::string> options;
-		if (!has_type) {
+		if (meta_type) {
+			options.push_back("TYPE " + SQLIdentifier(*meta_type));
+		} else if (!has_type) {
 			options.push_back("TYPE duckdb");
 		}
 		if (read_only) {
@@ -960,10 +1025,10 @@ void DuckLakeDatabase::Initialize(Connection &conn, VirtualCatalog::AttachInput 
 		             (option_list.empty() ? std::string() : option_list + ")"))
 		    .Drain();
 	}
-	auto exists = FetchAll(conn.Execute(
-	    "SELECT count(*) FROM duckdb_tables() WHERE database_name = " + SQLString(metadata_catalog) +
-	    (metadata_schema.empty() ? std::string() : " AND schema_name = " + SQLString(metadata_schema)) +
-	    " AND table_name = 'ducklake_metadata'"));
+	auto exists = FetchAll(
+	    conn.Execute("SELECT count(*) FROM duckdb_tables() WHERE database_name = " + SQLString(metadata_catalog) +
+	                 (metadata_schema.empty() ? std::string() : " AND schema_name = " + SQLString(metadata_schema)) +
+	                 " AND table_name = 'ducklake_metadata'"));
 	if (GetInt(exists[0][0]) == 0) {
 		if (read_only) {
 			throw InvalidInputException("Cannot create a DuckLake in read-only mode: \"" + path +
@@ -1010,7 +1075,8 @@ CREATE TABLE {METADATA_CATALOG}.ducklake_sort_expression(sort_id BIGINT, table_i
 INSERT INTO {METADATA_CATALOG}.ducklake_snapshot VALUES (0, NOW(), 0, 1, 0);
 INSERT INTO {METADATA_CATALOG}.ducklake_snapshot_changes VALUES (0, 'created_schema:"main"', NULL, NULL, NULL);
 )";
-		sql += "INSERT INTO {METADATA_CATALOG}.ducklake_metadata (key, value) VALUES ('version', '" +
+		sql += "INSERT INTO {METADATA_CATALOG}.ducklake_metadata (key, value) "
+		       "VALUES ('version', '" +
 		       std::string(DUCKLAKE_VERSION) + "'), ('created_by', 'DuckDB (stable C++ API)'), ('data_path', " +
 		       SQLString(data_path) + "), ('encrypted', 'false');\n";
 		sql += "INSERT INTO {METADATA_CATALOG}.ducklake_schema VALUES (0, " + SQLString(GenerateUUID()) +
@@ -1078,6 +1144,9 @@ std::unique_ptr<VirtualCatalogTransaction> DuckLakeDatabase::BeginTransaction(Be
 }
 
 VirtualSchemaEntry *DuckLakeDatabase::FindSchema(SchemaFindInput &input) {
+	if (MetadataQueryScope::Active()) {
+		return nullptr;
+	}
 	auto &context = input.GetContext();
 	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
 	auto at_clause = input.GetAtClause();
@@ -1092,6 +1161,9 @@ VirtualSchemaEntry *DuckLakeDatabase::FindSchema(SchemaFindInput &input) {
 }
 
 void DuckLakeDatabase::ListSchemas(SchemaListInput &input) {
+	if (MetadataQueryScope::Active()) {
+		return;
+	}
 	auto &context = input.GetContext();
 	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
 	auto &catalog = transaction.GetCatalog(context);
@@ -1135,7 +1207,8 @@ void DuckLakeDatabase::DropSchema(VirtualSchemaEntry &schema_entry, SchemaDropIn
 	}
 	if ((!tables.empty() || !views.empty()) && !input.IsCascade()) {
 		throw InvalidInputException("Cannot drop schema \"" + schema.name +
-		                            "\" because there are entries that depend on it. Use DROP...CASCADE to drop all "
+		                            "\" because there are entries that depend on "
+		                            "it. Use DROP...CASCADE to drop all "
 		                            "dependents.");
 	}
 	for (auto table : tables) {

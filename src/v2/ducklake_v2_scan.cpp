@@ -47,9 +47,11 @@ void ScanExec(TableFunction::ExecInput &input) {
 	}
 }
 
-//! The rows of a data file a delete file leaves, as the ranges between the deleted rows
+//! The rows of a data file a delete file leaves, as the ranges between the
+//! deleted rows
 std::string DeleteFilterQuery(const std::string &delete_path) {
-	return "SELECT pos + 1 AS row_start, lead(pos) OVER (ORDER BY pos) AS row_end, NULL::BIT AS bits FROM (SELECT "
+	return "SELECT pos + 1 AS row_start, lead(pos) OVER (ORDER BY pos ASC) AS "
+	       "row_end, NULL::BIT AS bits FROM (SELECT "
 	       "-1::BIGINT AS pos UNION ALL SELECT pos FROM read_parquet(" +
 	       SQLString(delete_path) + "))";
 }
@@ -64,7 +66,8 @@ idx_t SchemaDepth(const std::vector<DLColumn> &columns) {
 	return depth;
 }
 
-//! The type of a column definition of the schema option at a nesting level: every level has one type
+//! The type of a column definition of the schema option at a nesting level:
+//! every level has one type
 std::string SchemaEntryType(idx_t level, idx_t depth) {
 	std::string result = "STRUCT(name VARCHAR, type VARCHAR, default_value VARCHAR";
 	if (level < depth) {
@@ -215,7 +218,8 @@ public:
 	idx_t row_count = 0;
 };
 
-//! Writes the delete files of the rows deleted from data files, merged with the rows deleted before
+//! Writes the delete files of the rows deleted from data files, merged with the
+//! rows deleted before
 idx_t WriteDeletes(DuckLakeTransaction &transaction, Context &context, DLTableState &state,
                    const std::map<std::string, std::vector<int64_t>> &deleted) {
 	std::map<std::string, DLFile> files;
@@ -240,7 +244,7 @@ idx_t WriteDeletes(DuckLakeTransaction &transaction, Context &context, DLTableSt
 		DLNewDelete delete_file;
 		delete_file.path = state.path + "ducklake-" + GenerateUUID() + "-delete.parquet";
 		auto rows = transaction.Query(context, "COPY (SELECT " + SQLString(entry.first) + " AS file_path, pos FROM (" +
-		                                           source + ") ORDER BY pos) TO " + SQLString(delete_file.path) +
+		                                           source + ") ORDER BY pos ASC) TO " + SQLString(delete_file.path) +
 		                                           " (FORMAT parquet, RETURN_STATS)");
 		if (rows.size() != 1) {
 			throw InvalidInputException("DuckLake failed to write the delete file " + delete_file.path);
@@ -280,7 +284,8 @@ public:
 	std::map<std::string, std::vector<int64_t>> deleted;
 };
 
-//! An update: deletes the rows it changes, and writes them anew with the values assigned
+//! An update: deletes the rows it changes, and writes them anew with the values
+//! assigned
 class DuckLakeUpdate final : public VirtualTableModification {
 public:
 	DuckLakeUpdate(DuckLakeTransaction &transaction, std::shared_ptr<DLTableState> state, std::vector<idx_t> assigned)
@@ -343,7 +348,7 @@ public:
 			auto result = transaction.Query(
 			    context, "COPY (SELECT " + columns + " FROM read_parquet(" + SQLString(entry.first) +
 			                 ", schema = " + schema + ", file_row_number = true) r JOIN (VALUES " + values + ") u(" +
-			                 aliases + ") ON r.file_row_number = u.pos ORDER BY u.pos) TO " + SQLString(path) +
+			                 aliases + ") ON r.file_row_number = u.pos ORDER BY u.pos ASC) TO " + SQLString(path) +
 			                 " (FORMAT parquet, FIELD_IDS " + field_id_option + ", RETURN_STATS)");
 			if (result.size() != 1) {
 				throw InvalidInputException("DuckLake failed to write the updated rows to " + path);
@@ -365,7 +370,8 @@ public:
 
 	DuckLakeTransaction &transaction;
 	std::shared_ptr<DLTableState> state;
-	//! The table column of each assigned column, in the order the batches hold them
+	//! The table column of each assigned column, in the order the batches hold
+	//! them
 	std::vector<idx_t> assigned;
 	//! By data file: the positions updated, and the VALUES row of each
 	std::map<std::string, std::pair<std::vector<int64_t>, std::vector<std::string>>> rows;
