@@ -329,7 +329,7 @@ void DuckLakeSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input
 		state_table.columns[find_column(input.GetColumnName())].name = std::string(input.GetNewName());
 		break;
 	case Alteration::ADD_COLUMN: {
-		auto column = MakeColumn(std::string(input.GetColumnName()), input.GetColumnType(), state_table.next_column_id);
+		auto column = MakeColumn(std::string(input.GetNewName()), input.GetColumnType(), state_table.next_column_id);
 		if (auto default_value = input.GetColumnDefault()) {
 			column.default_value = std::string(*default_value);
 			column.initial_default = std::string(*default_value);
@@ -890,7 +890,7 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 		sql += "INSERT INTO {METADATA_CATALOG}.ducklake_schema_versions VALUES (" + snap + ", " +
 		       std::to_string(schema_version) + ", NULL);\n";
 	}
-	conn->Execute(database.Format(sql)).Drain();
+	ExecuteAll(*conn, database.Format(sql));
 }
 
 //===--------------------------------------------------------------------===//
@@ -931,9 +931,33 @@ void DuckLakeDatabase::Initialize(Connection &conn, VirtualCatalog::AttachInput 
 	// attach the metadata database, unless it is attached already
 	auto attached = FetchAll(conn.Execute("SELECT count(*) FROM duckdb_databases() WHERE database_name = " +
 	                                      SQLString(metadata_catalog)));
-	if (GetInt(attached[0][0]) == 0) {
+	bool is_attached = GetInt(attached[0][0]) > 0;
+	if (!is_attached && !input.GetOption("metadata_catalog")) {
+		// a DuckLake attached before (and detached since) left its metadata database attached: use it again
+		auto by_path = FetchAll(conn.Execute("SELECT database_name FROM duckdb_databases() WHERE path = " +
+		                                     SQLString(path) + " AND NOT internal"));
+		if (!by_path.empty()) {
+			metadata_catalog = GetText(by_path[0][0]);
+			is_attached = true;
+		}
+	}
+	if (!is_attached) {
+		// a path without a type prefix (e.g. sqlite:) is a DuckDB database
+		auto colon = path.find(':');
+		bool has_type = colon != std::string::npos && colon > 1 && path.find('/') > colon;
+		std::vector<std::string> options;
+		if (!has_type) {
+			options.push_back("TYPE duckdb");
+		}
+		if (read_only) {
+			options.push_back("READ_ONLY");
+		}
+		std::string option_list;
+		for (idx_t i = 0; i < options.size(); i++) {
+			option_list += (i == 0 ? " (" : ", ") + options[i];
+		}
 		conn.Execute("ATTACH " + SQLString(path) + " AS " + SQLIdentifier(metadata_catalog) +
-		             (read_only ? " (READ_ONLY)" : ""))
+		             (option_list.empty() ? std::string() : option_list + ")"))
 		    .Drain();
 	}
 	auto exists = FetchAll(conn.Execute(
@@ -992,7 +1016,7 @@ INSERT INTO {METADATA_CATALOG}.ducklake_snapshot_changes VALUES (0, 'created_sch
 		sql += "INSERT INTO {METADATA_CATALOG}.ducklake_schema VALUES (0, " + SQLString(GenerateUUID()) +
 		       "::UUID, 0, NULL, 'main', 'main/', true);\nCOMMIT;\n";
 		try {
-			conn.Execute(Format(sql)).Drain();
+			ExecuteAll(conn, Format(sql));
 		} catch (...) {
 			try {
 				conn.Execute("ROLLBACK").Drain();

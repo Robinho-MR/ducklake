@@ -158,6 +158,13 @@ std::string FromDuckLakeType(const std::string &type) {
 	throw InvalidInputException("DuckLake type \"" + type + "\" is not supported");
 }
 
+void ExecuteAll(Connection &conn, const std::string &sql) {
+	auto statements = conn.ParseSQL(sql);
+	while (auto statement = statements.Next()) {
+		conn.Execute(statement).Drain();
+	}
+}
+
 std::vector<std::vector<Value>> FetchAll(QueryResult result) {
 	std::vector<std::vector<Value>> rows;
 	while (true) {

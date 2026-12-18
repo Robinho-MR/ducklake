@@ -1,5 +1,7 @@
 #include "ducklake_v2.hpp"
 
+#include <algorithm>
+
 namespace ducklake_v2 {
 
 //===--------------------------------------------------------------------===//
@@ -31,8 +33,9 @@ void ScanExec(TableFunction::ExecInput &input) {
 	auto &factory = input.GetContext().GetFactory();
 	auto chunk = input.GetOutputChunk();
 	auto files = chunk.GetVector(0);
-	idx_t count = 0;
-	while (state.next < data.files.size() && count < chunk.GetCapacity()) {
+	auto count = std::min<idx_t>(data.files.size() - state.next, chunk.GetCapacity());
+	files.SetSize(count);
+	for (idx_t row = 0; row < count; row++) {
 		auto &file = data.files[state.next++];
 		std::vector<std::pair<std::string, Value>> fields;
 		fields.emplace_back("filename", Value::Create(factory, varchar_t(file.path)));
@@ -40,9 +43,8 @@ void ScanExec(TableFunction::ExecInput &input) {
 		fields.emplace_back("filter_query", file.filter_query
 		                                        ? Value::Create(factory, varchar_t(*file.filter_query))
 		                                        : Value::CreateNull(factory, factory.ParseType("VARCHAR")));
-		files.SetValue(count++, Value::CreateStruct(factory, fields));
+		files.SetValue(row, Value::CreateStruct(factory, fields));
 	}
-	files.SetSize(count);
 }
 
 //! The rows of a data file a delete file leaves, as the ranges between the deleted rows

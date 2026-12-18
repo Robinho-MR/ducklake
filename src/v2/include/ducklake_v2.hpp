@@ -40,6 +40,8 @@ std::string ToDuckLakeType(const LogicalType &type);
 //! The DuckDB name of the DuckLake type of a leaf column, e.g. INTEGER for int32
 std::string FromDuckLakeType(const std::string &type);
 
+//! Runs every statement of a SQL string
+void ExecuteAll(Connection &conn, const std::string &sql);
 //! Reads every row of a query result as values
 std::vector<std::vector<Value>> FetchAll(QueryResult result);
 int64_t GetInt(const Value &value, int64_t null_value = -1);
