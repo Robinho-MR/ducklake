@@ -1,5 +1,7 @@
 #include "ducklake_v2.hpp"
 
+#include <regex>
+
 #include <algorithm>
 
 namespace ducklake_v2 {
@@ -87,6 +89,53 @@ std::shared_ptr<DLViewState> DLCatalogState::FindView(const DLSchemaState &schem
 	return nullptr;
 }
 
+std::shared_ptr<DLMacroState> DLCatalogState::FindMacro(const DLSchemaState &schema, const std::string &name,
+                                                        bool table) const {
+	auto lower = Lower(name);
+	for (auto &macro : macros) {
+		if (!macro->dropped && macro->schema.get() == &schema && macro->IsTableMacro() == table &&
+		    Lower(macro->name) == lower) {
+			return macro;
+		}
+	}
+	return nullptr;
+}
+
+static bool IsStringDuckLakeType(const std::string &type) {
+	return type == "varchar" || type == "json" || type == "blob";
+}
+
+std::string DLMacroState::ToSQL() const {
+	std::string sql = "CREATE MACRO " + SQLIdentifier(name);
+	for (idx_t i = 0; i < impls.size(); i++) {
+		auto &impl = impls[i];
+		sql += i == 0 ? "(" : ", (";
+		for (idx_t p = 0; p < impl.parameters.size(); p++) {
+			auto &parameter = impl.parameters[p];
+			sql += (p == 0 ? "" : ", ") + SQLIdentifier(parameter.name);
+			if (parameter.type != "unknown") {
+				sql += " " + FromDuckLakeType(parameter.type);
+			}
+			auto &default_type = parameter.default_value_type;
+			if (default_type == "expression") {
+				sql += " := " + parameter.default_value;
+			} else if (default_type == "null") {
+				sql += " := NULL";
+			} else if (default_type != "unknown") {
+				// typed NULL defaults are stored as the text NULL
+				if (parameter.default_value == "NULL" && !IsStringDuckLakeType(default_type)) {
+					sql += " := NULL::" + FromDuckLakeType(default_type);
+				} else {
+					sql += " := " + SQLString(parameter.default_value) + "::" + FromDuckLakeType(default_type);
+				}
+			}
+		}
+		sql += impl.type == "table" ? ") AS TABLE " : ") AS ";
+		sql += impl.sql;
+	}
+	return sql;
+}
+
 static std::string ResolvePath(const std::string &base, const std::string &path, bool is_relative) {
 	return is_relative ? base + path : path;
 }
@@ -170,6 +219,174 @@ VirtualViewEntry &DuckLakeSchema::GetViewEntry(const std::shared_ptr<DLViewState
 	auto &ref = *result;
 	entries[view.get()] = std::move(result);
 	return ref;
+}
+
+VirtualFunctionEntry &DuckLakeSchema::GetMacroEntry(const std::shared_ptr<DLMacroState> &macro) {
+	auto entry = entries.find(macro.get());
+	if (entry != entries.end()) {
+		return entry->second->Cast<VirtualFunctionEntry>();
+	}
+	auto result = std::make_unique<VirtualFunctionEntry>(*this, macro->ToSQL());
+	auto &ref = *result;
+	entries[macro.get()] = std::move(result);
+	return ref;
+}
+
+namespace {
+
+struct DLBuiltInMacro {
+	const char *name;
+	const char *parameters;
+	const char *body;
+};
+
+// The table macros of every schema, as the original DuckLake defines them
+const DLBuiltInMacro DUCKLAKE_BUILT_IN_MACROS[] = {
+    {"snapshots", "", "FROM ducklake_snapshots({CATALOG})"},
+    {"current_snapshot", "", "FROM ducklake_current_snapshot({CATALOG})"},
+    {"last_committed_snapshot", "", "FROM ducklake_last_committed_snapshot({CATALOG})"},
+    {"table_info", "", "FROM ducklake_table_info({CATALOG})"},
+    {"options", "", "FROM ducklake_options({CATALOG})"},
+    {"settings", "", "FROM ducklake_settings({CATALOG})"},
+    {"set_option", "option, value, table_name := NULL, \"schema\" := NULL",
+     "FROM ducklake_set_option({CATALOG}, option, value, table_name => "
+     "table_name, \"schema\" => \"schema\")"},
+    {"set_commit_message", "author, commit_message, extra_info := NULL",
+     "FROM ducklake_set_commit_message({CATALOG}, author, commit_message, "
+     "extra_info => extra_info)"},
+    {"merge_adjacent_files", "", "FROM ducklake_merge_adjacent_files({CATALOG})"},
+    {"table_changes", "table_name, start_snapshot, end_snapshot",
+     "FROM ducklake_table_changes({CATALOG}, {SCHEMA}, table_name, "
+     "start_snapshot, end_snapshot)"},
+    {"table_deletions", "table_name, start_snapshot, end_snapshot",
+     "FROM ducklake_table_deletions({CATALOG}, {SCHEMA}, table_name, "
+     "start_snapshot, end_snapshot)"},
+    {"table_insertions", "table_name, start_snapshot, end_snapshot",
+     "FROM ducklake_table_insertions({CATALOG}, {SCHEMA}, table_name, "
+     "start_snapshot, end_snapshot)"},
+};
+
+std::string ReplaceAll(std::string text, const std::string &from, const std::string &to) {
+	for (auto pos = text.find(from); pos != std::string::npos; pos = text.find(from, pos + to.size())) {
+		text.replace(pos, from.size(), to);
+	}
+	return text;
+}
+
+} // namespace
+
+VirtualFunctionEntry *DuckLakeSchema::GetBuiltInMacro(const std::string &name) {
+	auto lower = Lower(name);
+	auto cached = built_in_macros.find(lower);
+	if (cached != built_in_macros.end()) {
+		return cached->second.get();
+	}
+	for (auto &macro : DUCKLAKE_BUILT_IN_MACROS) {
+		if (lower != macro.name) {
+			continue;
+		}
+		auto body = ReplaceAll(macro.body, "{CATALOG}", SQLString(GetDuckLakeDatabase().name));
+		body = ReplaceAll(body, "{SCHEMA}", SQLString(state->name));
+		auto sql = std::string("CREATE MACRO ") + macro.name + "(" + macro.parameters + ") AS TABLE " + body;
+		auto &entry = built_in_macros[lower] = std::make_unique<VirtualFunctionEntry>(*this, sql);
+		return entry.get();
+	}
+	return nullptr;
+}
+
+VirtualFunctionEntry *DuckLakeSchema::FindFunction(FunctionFindInput &input) {
+	auto &context = input.GetContext();
+	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
+	auto name = std::string(input.GetName());
+	auto table = input.GetKind() == FunctionNamespace::TABLE;
+	auto &catalog = transaction.GetCatalogAt(context, snapshot);
+	if (auto macro = catalog.FindMacro(*state, name, table)) {
+		return &GetMacroEntry(macro);
+	}
+	return table ? GetBuiltInMacro(name) : nullptr;
+}
+
+void DuckLakeSchema::ListFunctions(FunctionListInput &input) {
+	auto &context = input.GetContext();
+	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
+	auto &catalog = transaction.GetCatalogAt(context, snapshot);
+	for (auto &macro : catalog.macros) {
+		if (!macro->dropped && macro->schema == state) {
+			input.Add(GetMacroEntry(macro));
+		}
+	}
+}
+
+namespace {
+
+bool IsLiteralSQL(const std::string &sql) {
+	// a constant, or a constant cast to a type, e.g. NULL::DATE as CAST(NULL AS
+	// DATE)
+	static const std::regex LITERAL(
+	    R"(^(-?[0-9]+(\.[0-9]+)?|'([^']|'')*'|NULL|true|false|)"
+	    R"(CAST\((-?[0-9]+(\.[0-9]+)?|'([^']|'')*'|NULL|true|false) AS [A-Za-z_ ]+(\([0-9, ]+\))?\))$)",
+	    std::regex::icase);
+	return std::regex_match(sql, LITERAL);
+}
+
+} // namespace
+
+VirtualFunctionEntry &DuckLakeSchema::CreateMacro(MacroCreateInput &input) {
+	auto &context = input.GetContext();
+	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
+	transaction.CheckWritable("CREATE MACRO");
+	auto &catalog = transaction.GetCatalog(context);
+	auto macro = std::make_shared<DLMacroState>();
+	macro->schema = state;
+	macro->name = std::string(input.GetName());
+	macro->created = true;
+	auto type = input.IsTableMacro() ? "table" : "scalar";
+	for (idx_t o = 0; o < input.GetOverloadCount(); o++) {
+		DLMacroImpl impl;
+		impl.type = type;
+		impl.sql = std::string(input.GetBody(o));
+		for (idx_t i = 0; i < input.GetParameterCount(o); i++) {
+			DLMacroParameter parameter;
+			parameter.name = std::string(input.GetParameterName(o, i));
+			if (auto parameter_type = input.GetParameterType(o, i)) {
+				parameter.type = ToDuckLakeType(*parameter_type);
+			}
+			if (auto default_sql = input.GetParameterDefault(o, i)) {
+				auto sql = std::string(*default_sql);
+				if (Lower(sql) == "null") {
+					parameter.default_value_type = "null";
+				} else if (IsLiteralSQL(sql)) {
+					// a literal is stored as its value and type
+					auto rows = transaction.Query(context, "SELECT (" + sql + ")::VARCHAR, typeof(" + sql + ")");
+					parameter.default_value = rows[0][0].IsNull() ? "NULL" : GetText(rows[0][0]);
+					parameter.default_value_type = ToDuckLakeType(context.GetFactory().ParseType(GetText(rows[0][1])));
+				} else {
+					parameter.default_value = sql;
+					parameter.default_value_type = "expression";
+				}
+			}
+			impl.parameters.push_back(std::move(parameter));
+		}
+		macro->impls.push_back(std::move(impl));
+	}
+	catalog.macros.push_back(macro);
+	return GetMacroEntry(macro);
+}
+
+void DuckLakeSchema::DropFunction(VirtualFunctionEntry &function, FunctionDropInput &input) {
+	auto &context = input.GetContext();
+	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
+	auto &catalog = transaction.GetCatalog(context);
+	for (auto &macro : catalog.macros) {
+		auto entry = entries.find(macro.get());
+		if (entry != entries.end() && entry->second.get() == &function) {
+			transaction.CheckWritable("DROP MACRO");
+			macro->dropped = true;
+			return;
+		}
+	}
+	throw InvalidInputException("Cannot drop the DuckLake built-in function \"" + std::string(function.GetName()) +
+	                            "\"");
 }
 
 void DuckLakeSchema::Invalidate(const void *object) {
@@ -348,8 +565,9 @@ static bool IsWideningPromotion(const std::string &source, const std::string &ta
 	return false;
 }
 
-//! Changes `column` to `type`: the fields that stay keep their ids (matched by name), new ones are numbered from
-//! next_id and the others are dropped. Returns whether anything changed.
+//! Changes `column` to `type`: the fields that stay keep their ids (matched by
+//! name), new ones are numbered from next_id and the others are dropped.
+//! Returns whether anything changed.
 static bool EvolveColumn(DLColumn &column, const LogicalType &type, int64_t &next_id) {
 	auto new_type = ToDuckLakeType(type);
 	auto type_id = type.GetTypeId();
@@ -807,6 +1025,57 @@ void DuckLakeTransaction::LoadCatalog(Context &context, DLCatalogState &state, i
 		}
 		state.views.push_back(view);
 	}
+	std::map<int64_t, std::shared_ptr<DLMacroState>> macros;
+	for (auto &row : Query(context, "SELECT schema_id, macro_id, macro_name FROM "
+	                                "{METADATA_CATALOG}.ducklake_macro "
+	                                "WHERE" +
+	                                    filter + "ORDER BY macro_id ASC")) {
+		auto schema = schemas.find(GetInt(row[0]));
+		if (schema == schemas.end()) {
+			continue;
+		}
+		auto macro = std::make_shared<DLMacroState>();
+		macro->id = GetInt(row[1]);
+		macro->schema = schema->second;
+		macro->name = GetText(row[2]);
+		macros[macro->id] = macro;
+	}
+	if (!macros.empty()) {
+		std::map<std::pair<int64_t, int64_t>, DLMacroImpl> impls;
+		for (auto &row : Query(context, "SELECT macro_id, impl_id, sql, type FROM "
+		                                "{METADATA_CATALOG}.ducklake_macro_impl "
+		                                "ORDER BY macro_id ASC, impl_id ASC")) {
+			if (macros.count(GetInt(row[0]))) {
+				auto &impl = impls[{GetInt(row[0]), GetInt(row[1])}];
+				impl.sql = GetText(row[2]);
+				impl.type = GetText(row[3]);
+			}
+		}
+		for (auto &row : Query(context, "SELECT macro_id, impl_id, parameter_name, "
+		                                "parameter_type, default_value, "
+		                                "default_value_type FROM "
+		                                "{METADATA_CATALOG}.ducklake_macro_parameters "
+		                                "ORDER BY macro_id ASC, impl_id ASC, column_id ASC")) {
+			auto impl = impls.find({GetInt(row[0]), GetInt(row[1])});
+			if (impl == impls.end()) {
+				continue;
+			}
+			DLMacroParameter parameter;
+			parameter.name = GetText(row[2]);
+			parameter.type = row[3].IsNull() ? "unknown" : GetText(row[3]);
+			parameter.default_value = row[4].IsNull() ? "NULL" : GetText(row[4]);
+			parameter.default_value_type = row[5].IsNull() ? "unknown" : GetText(row[5]);
+			impl->second.parameters.push_back(std::move(parameter));
+		}
+		for (auto &impl : impls) {
+			macros[impl.first.first]->impls.push_back(std::move(impl.second));
+		}
+		for (auto &macro : macros) {
+			if (!macro.second->impls.empty()) {
+				state.macros.push_back(macro.second);
+			}
+		}
+	}
 	// comments are the tags named comment
 	std::map<int64_t, std::optional<std::string> *> commented;
 	for (auto &table : state.tables) {
@@ -815,14 +1084,16 @@ void DuckLakeTransaction::LoadCatalog(Context &context, DLCatalogState &state, i
 	for (auto &view : state.views) {
 		commented[view->id] = &view->comment;
 	}
-	for (auto &row : Query(context, "SELECT object_id, value FROM {METADATA_CATALOG}.ducklake_tag WHERE" + filter +
-	                                    "AND key = 'comment' ORDER BY object_id ASC")) {
+	for (auto &row : Query(context, "SELECT object_id, value FROM "
+	                                "{METADATA_CATALOG}.ducklake_tag WHERE" +
+	                                    filter + "AND key = 'comment' ORDER BY object_id ASC")) {
 		auto entry = commented.find(GetInt(row[0]));
 		if (entry != commented.end() && !row[1].IsNull()) {
 			*entry->second = GetText(row[1]);
 		}
 	}
-	for (auto &row : Query(context, "SELECT table_id, column_id, value FROM {METADATA_CATALOG}.ducklake_column_tag "
+	for (auto &row : Query(context, "SELECT table_id, column_id, value FROM "
+	                                "{METADATA_CATALOG}.ducklake_column_tag "
 	                                "WHERE" +
 	                                    filter + "AND key = 'comment' ORDER BY table_id ASC, column_id ASC")) {
 		auto table = tables.find(GetInt(row[0]));
@@ -972,6 +1243,11 @@ bool DuckLakeTransaction::HasChanges() const {
 	}
 	for (auto &view : catalog->views) {
 		if (view->created != view->dropped || (view->comment_changed && !view->dropped)) {
+			return true;
+		}
+	}
+	for (auto &macro : catalog->macros) {
+		if (macro->created != macro->dropped) {
 			return true;
 		}
 	}
@@ -1227,6 +1503,39 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 				       (relative ? "true" : "false") + ", 'parquet', " + std::to_string(delete_file.delete_count) +
 				       ", " + std::to_string(delete_file.file_size) + ", " + std::to_string(delete_file.footer_size) +
 				       ");\n";
+			}
+		}
+	}
+	for (auto table_macros : {false, true}) {
+		auto kind = std::string(table_macros ? "table_macro" : "scalar_macro");
+		for (auto &macro : catalog->macros) {
+			if (macro->IsTableMacro() != table_macros || macro->created == macro->dropped) {
+				continue;
+			}
+			schema_changed = true;
+			if (macro->dropped) {
+				changes.push_back("dropped_" + kind + ":" + std::to_string(macro->id));
+				sql += "UPDATE {METADATA_CATALOG}.ducklake_macro SET end_snapshot = " + snap +
+				       " WHERE macro_id = " + std::to_string(macro->id) + " AND end_snapshot IS NULL;\n";
+				continue;
+			}
+			macro->id = next_catalog_id++;
+			auto macro_id = std::to_string(macro->id);
+			changes.push_back("created_" + kind + ":" + macro->schema->name + "." + SQLIdentifier(macro->name));
+			sql += "INSERT INTO {METADATA_CATALOG}.ducklake_macro VALUES (" + std::to_string(macro->schema->id) + ", " +
+			       macro_id + ", " + SQLString(macro->name) + ", " + snap + ", NULL);\n";
+			for (idx_t i = 0; i < macro->impls.size(); i++) {
+				auto &impl = macro->impls[i];
+				sql += "INSERT INTO {METADATA_CATALOG}.ducklake_macro_impl VALUES (" + macro_id + ", " +
+				       std::to_string(i) + ", 'duckdb', " + SQLString(impl.sql) + ", " + SQLString(impl.type) + ");\n";
+				for (idx_t p = 0; p < impl.parameters.size(); p++) {
+					auto &parameter = impl.parameters[p];
+					sql += "INSERT INTO {METADATA_CATALOG}.ducklake_macro_parameters "
+					       "VALUES (" +
+					       macro_id + ", " + std::to_string(i) + ", " + std::to_string(p) + ", " +
+					       SQLString(parameter.name) + ", " + SQLString(parameter.type) + ", " +
+					       SQLString(parameter.default_value) + ", " + SQLString(parameter.default_value_type) + ");\n";
+				}
 			}
 		}
 	}

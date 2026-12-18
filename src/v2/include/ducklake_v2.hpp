@@ -153,6 +153,43 @@ struct DLViewState {
 	bool dropped = false;
 };
 
+//! A parameter of a macro implementation, as ducklake_macro_parameters stores
+//! it
+struct DLMacroParameter {
+	std::string name;
+	//! The DuckLake type, or unknown for a parameter without one
+	std::string type = "unknown";
+	//! The default as text: a literal value or the SQL of an expression; NULL
+	//! when there is none
+	std::string default_value = "NULL";
+	//! The DuckLake type of a literal default, expression, null, or unknown when
+	//! there is none
+	std::string default_value_type = "unknown";
+};
+
+//! An overload of a macro, as ducklake_macro_impl stores it
+struct DLMacroImpl {
+	std::string sql;
+	//! scalar or table
+	std::string type;
+	std::vector<DLMacroParameter> parameters;
+};
+
+struct DLMacroState {
+	int64_t id = -1;
+	std::shared_ptr<DLSchemaState> schema;
+	std::string name;
+	std::vector<DLMacroImpl> impls;
+	bool created = false;
+	bool dropped = false;
+
+	bool IsTableMacro() const {
+		return !impls.empty() && impls[0].type == "table";
+	}
+	//! The macro as a CREATE MACRO statement
+	std::string ToSQL() const;
+};
+
 //! The schemas, tables and views of a DuckLake at a snapshot, as a transaction
 //! sees them
 struct DLCatalogState {
@@ -160,7 +197,9 @@ struct DLCatalogState {
 	std::vector<std::shared_ptr<DLSchemaState>> schemas;
 	std::vector<std::shared_ptr<DLTableState>> tables;
 	std::vector<std::shared_ptr<DLViewState>> views;
+	std::vector<std::shared_ptr<DLMacroState>> macros;
 
+	std::shared_ptr<DLMacroState> FindMacro(const DLSchemaState &schema, const std::string &name, bool table) const;
 	std::shared_ptr<DLSchemaState> FindSchema(const std::string &name) const;
 	std::shared_ptr<DLTableState> FindTable(const DLSchemaState &schema, const std::string &name) const;
 	std::shared_ptr<DLViewState> FindView(const DLSchemaState &schema, const std::string &name) const;
@@ -204,12 +243,20 @@ public:
 	void PlanCreateTableAs(ModifyPlanInput &input) override;
 	void AlterTable(VirtualTableEntry &table, TableAlterInput &input) override;
 	void SetComment(VirtualCatalogEntry &entry, CommentInput &input) override;
+	VirtualFunctionEntry *FindFunction(FunctionFindInput &input) override;
+	void ListFunctions(FunctionListInput &input) override;
+	VirtualFunctionEntry &CreateMacro(MacroCreateInput &input) override;
+	void DropFunction(VirtualFunctionEntry &function, FunctionDropInput &input) override;
 
 	DuckLakeDatabase &GetDuckLakeDatabase();
 	//! The entry of a table or view state, built once per transaction (and again
 	//! after an ALTER)
 	VirtualTableEntry &GetTableEntry(Context &context, const std::shared_ptr<DLTableState> &table);
 	VirtualViewEntry &GetViewEntry(const std::shared_ptr<DLViewState> &view);
+	VirtualFunctionEntry &GetMacroEntry(const std::shared_ptr<DLMacroState> &macro);
+	//! The table macro DuckLake defines in every schema, e.g. snapshots(), or
+	//! null
+	VirtualFunctionEntry *GetBuiltInMacro(const std::string &name);
 	//! Builds the entry of a table again the next time, after it changed
 	void Invalidate(const void *state);
 
@@ -220,6 +267,7 @@ public:
 private:
 	std::map<const void *, std::unique_ptr<VirtualCatalogEntry>> entries;
 	std::vector<std::unique_ptr<VirtualCatalogEntry>> graveyard;
+	std::map<std::string, std::unique_ptr<VirtualFunctionEntry>> built_in_macros;
 };
 
 //===--------------------------------------------------------------------===//
