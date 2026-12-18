@@ -1,0 +1,327 @@
+//===----------------------------------------------------------------------===//
+//                         DuckLake
+//
+// ducklake_v2.hpp
+//
+// DuckLake on DuckDB's stable C++ API (tools/cpp/duckdb_cpp.hpp): a virtual
+// catalog over the DuckLake metadata tables, read and written through SQL on
+// a connection of the database DuckLake runs in.
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "duckdb_cpp_extension.hpp"
+
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace ducklake_v2 {
+
+using namespace duckdb::cxx;
+
+//! The name of the database type, as ATTACH 'ducklake:...' and ATTACH ... (TYPE
+//! ducklake) resolve it
+constexpr const char *DUCKLAKE_TYPE = "ducklake";
+//! The DuckLake format version this implementation reads and writes
+constexpr const char *DUCKLAKE_VERSION = "1.0";
+
+//===--------------------------------------------------------------------===//
+// Utilities
+//===--------------------------------------------------------------------===//
+std::string SQLString(const std::string &text);
+std::string SQLIdentifier(const std::string &text);
+std::string Lower(std::string text);
+std::string GenerateUUID();
+//! The DuckLake name of a type, e.g. int32 for INTEGER, or struct for a STRUCT
+std::string ToDuckLakeType(const LogicalType &type);
+//! The DuckDB name of the DuckLake type of a leaf column, e.g. INTEGER for
+//! int32
+std::string FromDuckLakeType(const std::string &type);
+
+//! Runs every statement of a SQL string
+void ExecuteAll(Connection &conn, const std::string &sql);
+//! Reads every row of a query result as values
+std::vector<std::vector<Value>> FetchAll(QueryResult result);
+int64_t GetInt(const Value &value, int64_t null_value = -1);
+std::string GetText(const Value &value);
+
+//===--------------------------------------------------------------------===//
+// Metadata
+//===--------------------------------------------------------------------===//
+//! A column of a table, with its DuckLake field id and its nested fields
+struct DLColumn {
+	int64_t id = 0;
+	std::string name;
+	//! The DuckLake type of the column itself: e.g. int32, or struct, list or map
+	//! for a nested column
+	std::string type;
+	bool nulls_allowed = true;
+	std::optional<std::string> default_value;
+	std::optional<std::string> initial_default;
+	std::optional<std::string> comment;
+	//! Whether the transaction set the comment
+	bool comment_changed = false;
+	std::vector<DLColumn> children;
+
+	//! The DuckDB type of the column, as SQL
+	std::string DuckDBType() const;
+};
+
+//! Builds a column of a new table from its DuckDB type, numbering it and its
+//! nested fields from next_id
+DLColumn MakeColumn(const std::string &name, const LogicalType &type, int64_t &next_id);
+
+//! A data file of a table
+struct DLFile {
+	//! The id in the metadata; -1 for a file the transaction wrote
+	int64_t id = -1;
+	std::string path;
+	int64_t record_count = 0;
+	int64_t file_size = 0;
+	int64_t footer_size = 0;
+	int64_t row_id_start = 0;
+	//! The delete file of the file, if any
+	int64_t delete_file_id = -1;
+	std::string delete_path;
+	int64_t delete_count = 0;
+	//! The statistics the writer reported: by quoted column path, then by name
+	std::map<std::string, std::map<std::string, std::string>> column_statistics;
+};
+
+//! A delete file the transaction wrote, holding every row deleted from a data
+//! file
+struct DLNewDelete {
+	std::string path;
+	int64_t delete_count = 0;
+	int64_t file_size = 0;
+	int64_t footer_size = 0;
+};
+
+struct DLSchemaState {
+	//! -1 for a schema created in the transaction, until it commits
+	int64_t id = -1;
+	std::string name;
+	//! The absolute path of the schema's directory, ending in /
+	std::string path;
+	bool created = false;
+	bool dropped = false;
+};
+
+struct DLTableState {
+	//! -1 for a table created in the transaction, until it commits
+	int64_t id = -1;
+	std::string uuid;
+	std::shared_ptr<DLSchemaState> schema;
+	std::string name;
+	std::vector<DLColumn> columns;
+	//! The absolute path of the table's directory, ending in /
+	std::string path;
+	//! The path as stored, relative to the schema's path
+	std::string stored_path;
+	int64_t next_column_id = 1;
+	//! The snapshot the state was read at
+	int64_t snapshot = -1;
+	bool files_loaded = false;
+	std::vector<DLFile> files;
+
+	std::optional<std::string> comment;
+	bool comment_changed = false;
+
+	bool created = false;
+	bool dropped = false;
+	bool altered = false;
+	bool deleted_from = false;
+	std::vector<DLFile> new_files;
+	//! By the path of the data file
+	std::map<std::string, DLNewDelete> new_deletes;
+};
+
+struct DLViewState {
+	int64_t id = -1;
+	std::string uuid;
+	std::shared_ptr<DLSchemaState> schema;
+	std::string name;
+	std::string sql;
+	std::vector<std::string> aliases;
+	std::optional<std::string> comment;
+	bool comment_changed = false;
+	bool created = false;
+	bool dropped = false;
+};
+
+//! The schemas, tables and views of a DuckLake at a snapshot, as a transaction
+//! sees them
+struct DLCatalogState {
+	int64_t snapshot = -1;
+	std::vector<std::shared_ptr<DLSchemaState>> schemas;
+	std::vector<std::shared_ptr<DLTableState>> tables;
+	std::vector<std::shared_ptr<DLViewState>> views;
+
+	std::shared_ptr<DLSchemaState> FindSchema(const std::string &name) const;
+	std::shared_ptr<DLTableState> FindTable(const DLSchemaState &schema, const std::string &name) const;
+	std::shared_ptr<DLViewState> FindView(const DLSchemaState &schema, const std::string &name) const;
+};
+
+struct DLSnapshot {
+	int64_t id = -1;
+	int64_t schema_version = 0;
+	int64_t next_catalog_id = 0;
+	int64_t next_file_id = 0;
+};
+
+//===--------------------------------------------------------------------===//
+// Catalog entries
+//===--------------------------------------------------------------------===//
+class DuckLakeDatabase;
+class DuckLakeSchema;
+class DuckLakeTransaction;
+
+class DuckLakeTable final : public VirtualTableEntry {
+public:
+	DuckLakeTable(DuckLakeSchema &schema, const VirtualTableInfo &info, std::shared_ptr<DLTableState> state);
+
+	void BindScan(ScanBindInput &input) override;
+	void PlanModification(ModifyPlanInput &input) override;
+	std::unique_ptr<VirtualTableModification> BeginModification(ModifyBeginInput &input) override;
+
+	std::shared_ptr<DLTableState> state;
+};
+
+class DuckLakeSchema final : public VirtualSchemaEntry {
+public:
+	DuckLakeSchema(DuckLakeDatabase &database, std::shared_ptr<DLSchemaState> state, int64_t snapshot);
+
+	VirtualCatalogEntry *FindTable(TableFindInput &input) override;
+	void ListTables(TableListInput &input) override;
+	VirtualTableEntry &CreateTable(TableCreateInput &input) override;
+	VirtualViewEntry &CreateView(ViewCreateInput &input) override;
+	void DropTable(VirtualTableEntry &table, TableDropInput &input) override;
+	void DropView(VirtualViewEntry &view, ViewDropInput &input) override;
+	void PlanCreateTableAs(ModifyPlanInput &input) override;
+	void AlterTable(VirtualTableEntry &table, TableAlterInput &input) override;
+	void SetComment(VirtualCatalogEntry &entry, CommentInput &input) override;
+
+	DuckLakeDatabase &GetDuckLakeDatabase();
+	//! The entry of a table or view state, built once per transaction (and again
+	//! after an ALTER)
+	VirtualTableEntry &GetTableEntry(Context &context, const std::shared_ptr<DLTableState> &table);
+	VirtualViewEntry &GetViewEntry(const std::shared_ptr<DLViewState> &view);
+	//! Builds the entry of a table again the next time, after it changed
+	void Invalidate(const void *state);
+
+	std::shared_ptr<DLSchemaState> state;
+	//! The snapshot the schema was found at
+	int64_t snapshot;
+
+private:
+	std::map<const void *, std::unique_ptr<VirtualCatalogEntry>> entries;
+	std::vector<std::unique_ptr<VirtualCatalogEntry>> graveyard;
+};
+
+//===--------------------------------------------------------------------===//
+// Transactions
+//===--------------------------------------------------------------------===//
+class DuckLakeTransaction final : public VirtualCatalogTransaction {
+public:
+	DuckLakeTransaction(DuckLakeDatabase &database, bool read_only);
+	~DuckLakeTransaction() override;
+
+	void Commit(Context &context) override;
+	void Rollback(Context &context) override;
+
+	//! Runs a query on the metadata in the transaction, with {METADATA_CATALOG}
+	//! replaced
+	std::vector<std::vector<Value>> Query(Context &context, const std::string &sql);
+	std::vector<std::vector<Value>> Query(Context &context, const std::string &sql, const std::vector<Value> &params);
+	//! The snapshot the transaction reads
+	const DLSnapshot &GetSnapshot(Context &context);
+	//! The catalog at the transaction's snapshot, with its changes; or at another
+	//! snapshot, read-only
+	DLCatalogState &GetCatalog(Context &context);
+	DLCatalogState &GetCatalogAt(Context &context, int64_t snapshot);
+	//! The snapshot an AT clause names
+	int64_t ResolveAtClause(Context &context, const AtClause &at_clause);
+	//! The files of a table as the transaction sees them
+	std::vector<DLFile> GetFiles(Context &context, DLTableState &table);
+	//! The schema entry of a schema state
+	DuckLakeSchema &GetSchemaEntry(const std::shared_ptr<DLSchemaState> &schema, int64_t snapshot);
+	void CheckWritable(const char *operation);
+
+	DuckLakeDatabase &database;
+	bool read_only;
+	std::mutex lock;
+	//! The directory the files of a CREATE TABLE ... AS were written to, for the
+	//! table it creates
+	std::string pending_create_table_as_path;
+
+private:
+	Connection &GetConnection(Context &context);
+	void LoadCatalog(Context &context, DLCatalogState &state, int64_t snapshot);
+	void LoadFiles(Context &context, DLTableState &table);
+	bool HasChanges() const;
+	void WriteCommit(Context &context);
+
+private:
+	std::optional<Connection> conn;
+	bool snapshot_loaded = false;
+	DLSnapshot snapshot;
+	std::unique_ptr<DLCatalogState> catalog;
+	std::map<int64_t, std::unique_ptr<DLCatalogState>> catalogs_at;
+	std::map<const DLSchemaState *, std::unique_ptr<DuckLakeSchema>> schema_entries;
+	std::vector<std::unique_ptr<DuckLakeSchema>> graveyard;
+};
+
+//===--------------------------------------------------------------------===//
+// The database
+//===--------------------------------------------------------------------===//
+class DuckLakeDatabase final : public VirtualDatabase {
+public:
+	explicit DuckLakeDatabase(VirtualCatalog::AttachInput &input);
+
+	std::unique_ptr<VirtualCatalogTransaction> BeginTransaction(BeginTransactionInput &input) override;
+	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override;
+	void ListSchemas(SchemaListInput &input) override;
+	VirtualSchemaEntry &CreateSchema(SchemaCreateInput &input) override;
+	void DropSchema(VirtualSchemaEntry &schema, SchemaDropInput &input) override;
+
+	//! The query with {METADATA_CATALOG} replaced by the metadata catalog (and
+	//! schema)
+	std::string Format(const std::string &sql) const;
+	//! The DuckLake attached under a name
+	static DuckLakeDatabase &Find(Context &context, const std::string &name);
+
+	std::string name;
+	std::string metadata_catalog;
+	std::string metadata_schema;
+	std::string data_path;
+	bool read_only = false;
+	//! The snapshot a read-only attach is pinned to, as an AT clause would name
+	//! it
+	std::optional<std::string> pinned_version;
+	std::optional<std::string> pinned_time;
+	VirtualScanFunction scan_function;
+
+private:
+	void Initialize(Connection &conn, VirtualCatalog::AttachInput &input);
+};
+
+//===--------------------------------------------------------------------===//
+// Scans and writes
+//===--------------------------------------------------------------------===//
+TableFunction MakeScanFunction(Factory &factory);
+//! The `schema` option of the reader: the columns of a table by field id
+Value MakeReaderSchema(Factory &factory, const std::vector<DLColumn> &columns);
+//! Declares that an insert writes parquet files with the field ids of the
+//! columns to a directory
+void PlanParquetWrite(ModifyPlanInput &input, Context &context, const std::string &directory,
+                      const std::vector<DLColumn> &columns);
+//! Creates a directory and its parents
+void CreateDirectories(Context &context, const std::string &path);
+
+void RegisterFunctions(Extension &extension, Factory &factory);
+
+} // namespace ducklake_v2

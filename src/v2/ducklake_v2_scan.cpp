@@ -1,0 +1,413 @@
+#include "ducklake_v2.hpp"
+
+#include <algorithm>
+
+namespace ducklake_v2 {
+
+//===--------------------------------------------------------------------===//
+// The scan: the data files of a table, read by read_parquet
+//===--------------------------------------------------------------------===//
+namespace {
+
+struct ScanFile {
+	std::string path;
+	int64_t row_count = 0;
+	std::optional<std::string> filter_query;
+};
+
+struct ScanData {
+	std::vector<ScanFile> files;
+};
+
+struct ScanState {
+	idx_t next = 0;
+};
+
+void ScanInitGlobal(TableFunction::InitGlobalInput &input) {
+	input.SetGlobalState<ScanState>();
+}
+
+void ScanExec(TableFunction::ExecInput &input) {
+	auto &data = input.GetBindData<ScanData>();
+	auto &state = input.GetGlobalState<ScanState>();
+	auto &factory = input.GetContext().GetFactory();
+	auto chunk = input.GetOutputChunk();
+	auto files = chunk.GetVector(0);
+	auto count = std::min<idx_t>(data.files.size() - state.next, chunk.GetCapacity());
+	files.SetSize(count);
+	for (idx_t row = 0; row < count; row++) {
+		auto &file = data.files[state.next++];
+		std::vector<std::pair<std::string, Value>> fields;
+		fields.emplace_back("filename", Value::Create(factory, varchar_t(file.path)));
+		fields.emplace_back("row_count", Value::Create(factory, static_cast<uint64_t>(file.row_count)));
+		fields.emplace_back("filter_query", file.filter_query
+		                                        ? Value::Create(factory, varchar_t(*file.filter_query))
+		                                        : Value::CreateNull(factory, factory.ParseType("VARCHAR")));
+		files.SetValue(row, Value::CreateStruct(factory, fields));
+	}
+}
+
+//! The rows of a data file a delete file leaves, as the ranges between the
+//! deleted rows
+std::string DeleteFilterQuery(const std::string &delete_path) {
+	return "SELECT pos + 1 AS row_start, lead(pos) OVER (ORDER BY pos ASC) AS "
+	       "row_end, NULL::BIT AS bits FROM (SELECT "
+	       "-1::BIGINT AS pos UNION ALL SELECT pos FROM read_parquet(" +
+	       SQLString(delete_path) + "))";
+}
+
+idx_t SchemaDepth(const std::vector<DLColumn> &columns) {
+	idx_t depth = 0;
+	for (auto &column : columns) {
+		if (!column.children.empty()) {
+			depth = std::max<idx_t>(depth, 1 + SchemaDepth(column.children));
+		}
+	}
+	return depth;
+}
+
+//! The type of a column definition of the schema option at a nesting level:
+//! every level has one type
+std::string SchemaEntryType(idx_t level, idx_t depth) {
+	std::string result = "STRUCT(name VARCHAR, type VARCHAR, default_value VARCHAR";
+	if (level < depth) {
+		result += ", children MAP(INTEGER, " + SchemaEntryType(level + 1, depth) + ")";
+	}
+	return result + ")";
+}
+
+Value MakeSchemaMap(Factory &factory, const std::vector<DLColumn> &columns, idx_t level, idx_t depth) {
+	std::vector<std::pair<Value, Value>> entries;
+	for (auto &column : columns) {
+		std::vector<std::pair<std::string, Value>> fields;
+		fields.emplace_back("name", Value::Create(factory, varchar_t(column.name)));
+		fields.emplace_back("type", Value::Create(factory, varchar_t(column.DuckDBType())));
+		fields.emplace_back("default_value", column.initial_default
+		                                         ? Value::Create(factory, varchar_t(*column.initial_default))
+		                                         : Value::CreateNull(factory, factory.ParseType("VARCHAR")));
+		if (level < depth) {
+			auto children_type = "MAP(INTEGER, " + SchemaEntryType(level + 1, depth) + ")";
+			fields.emplace_back("children", column.children.empty()
+			                                    ? Value::CreateNull(factory, factory.ParseType(children_type))
+			                                    : MakeSchemaMap(factory, column.children, level + 1, depth));
+		}
+		entries.emplace_back(Value::Create(factory, static_cast<int32_t>(column.id)),
+		                     Value::CreateStruct(factory, fields));
+	}
+	return Value::CreateMap(factory, entries);
+}
+
+Value MakeFieldId(Factory &factory, const DLColumn &column) {
+	if (column.children.empty()) {
+		return Value::Create(factory, static_cast<int32_t>(column.id));
+	}
+	std::vector<std::pair<std::string, Value>> fields;
+	fields.emplace_back("__duckdb_field_id", Value::Create(factory, static_cast<int32_t>(column.id)));
+	for (auto &child : column.children) {
+		fields.emplace_back(child.name, MakeFieldId(factory, child));
+	}
+	return Value::CreateStruct(factory, fields);
+}
+
+} // namespace
+
+TableFunction MakeScanFunction(Factory &factory) {
+	auto function = TableFunction::Create(factory);
+	function.SetName("ducklake_scan");
+	function.SetFileReader("read_parquet",
+	                       factory.ParseType("STRUCT(filename VARCHAR, row_count UBIGINT, filter_query VARCHAR)"));
+	function.SetInitGlobalCallback(ScanInitGlobal);
+	function.SetExecCallback(ScanExec);
+	return function;
+}
+
+Value MakeReaderSchema(Factory &factory, const std::vector<DLColumn> &columns) {
+	return MakeSchemaMap(factory, columns, 0, SchemaDepth(columns));
+}
+
+void DuckLakeTable::BindScan(ScanBindInput &input) {
+	auto &context = input.GetContext();
+	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
+	ScanData data;
+	idx_t cardinality = 0;
+	for (auto &file : transaction.GetFiles(context, *state)) {
+		ScanFile scan_file;
+		scan_file.path = file.path;
+		scan_file.row_count = file.record_count - file.delete_count;
+		if (!file.delete_path.empty()) {
+			scan_file.filter_query = DeleteFilterQuery(file.delete_path);
+		}
+		cardinality += static_cast<idx_t>(scan_file.row_count);
+		data.files.push_back(std::move(scan_file));
+	}
+	input.SetBindData<ScanData>(std::move(data));
+	input.SetCardinality(cardinality, true);
+	input.SetReaderOption("schema", MakeReaderSchema(context.GetFactory(), state->columns));
+}
+
+//===--------------------------------------------------------------------===//
+// Writes
+//===--------------------------------------------------------------------===//
+void CreateDirectories(Context &context, const std::string &path) {
+	if (path.find("://") != std::string::npos) {
+		return;
+	}
+	auto fs = context.GetFileSystem();
+	for (size_t pos = path.find('/', 1); pos != std::string::npos; pos = path.find('/', pos + 1)) {
+		auto directory = path.substr(0, pos);
+		if (!fs.Stat(directory)) {
+			fs.CreateDirectory(directory);
+		}
+	}
+}
+
+void PlanParquetWrite(ModifyPlanInput &input, Context &context, const std::string &directory,
+                      const std::vector<DLColumn> &columns) {
+	auto &factory = context.GetFactory();
+	CreateDirectories(context, directory);
+	input.WriteFiles("parquet", directory);
+	std::vector<std::pair<std::string, Value>> field_ids;
+	for (auto &column : columns) {
+		field_ids.emplace_back(column.name, MakeFieldId(factory, column));
+	}
+	input.SetWriteOption("FIELD_IDS", Value::CreateStruct(factory, field_ids));
+	input.SetWriteOption("FILENAME_PATTERN", Value::Create(factory, varchar_t("ducklake-{uuid}")));
+	input.SetWriteOption("FILE_SIZE_BYTES", Value::Create(factory, static_cast<int64_t>(512) << 20));
+	input.SetWriteOption("OVERWRITE_OR_IGNORE", Value::Create(factory, true));
+}
+
+void DuckLakeTable::PlanModification(ModifyPlanInput &input) {
+	auto &context = input.GetContext();
+	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
+	transaction.CheckWritable("INSERT");
+	PlanParquetWrite(input, context, state->path, state->columns);
+}
+
+namespace {
+
+class DuckLakeInsert final : public VirtualTableModification {
+public:
+	DuckLakeInsert(DuckLakeTransaction &transaction, std::shared_ptr<DLTableState> state)
+	    : transaction(transaction), state(std::move(state)) {
+	}
+
+	void Sink(SinkInput &input) override {
+		for (auto &written : input.GetWrittenFiles()) {
+			DLFile file;
+			file.path = written.path;
+			file.record_count = static_cast<int64_t>(written.row_count);
+			file.file_size = static_cast<int64_t>(written.file_size);
+			file.footer_size = static_cast<int64_t>(written.footer_size);
+			file.column_statistics = written.column_statistics;
+			row_count += written.row_count;
+			if (written.row_count > 0) {
+				files.push_back(std::move(file));
+			}
+		}
+	}
+
+	void Finalize(FinalizeInput &input) override {
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		state->new_files.insert(state->new_files.end(), files.begin(), files.end());
+		input.SetRowCount(row_count);
+	}
+
+	DuckLakeTransaction &transaction;
+	std::shared_ptr<DLTableState> state;
+	std::vector<DLFile> files;
+	idx_t row_count = 0;
+};
+
+//! Writes the delete files of the rows deleted from data files, merged with the
+//! rows deleted before
+idx_t WriteDeletes(DuckLakeTransaction &transaction, Context &context, DLTableState &state,
+                   const std::map<std::string, std::vector<int64_t>> &deleted) {
+	std::map<std::string, DLFile> files;
+	for (auto &file : transaction.GetFiles(context, state)) {
+		files[file.path] = file;
+	}
+	idx_t row_count = 0;
+	for (auto &entry : deleted) {
+		auto file = files.find(entry.first);
+		if (file == files.end()) {
+			throw InvalidInputException("DuckLake cannot delete from the unknown file " + entry.first);
+		}
+		std::string positions = "[";
+		for (idx_t i = 0; i < entry.second.size(); i++) {
+			positions += (i == 0 ? "" : ",") + std::to_string(entry.second[i]);
+		}
+		positions += "]";
+		std::string source = "SELECT unnest(" + positions + "::BIGINT[]) AS pos";
+		if (!file->second.delete_path.empty()) {
+			source += " UNION SELECT pos FROM read_parquet(" + SQLString(file->second.delete_path) + ")";
+		}
+		DLNewDelete delete_file;
+		delete_file.path = state.path + "ducklake-" + GenerateUUID() + "-delete.parquet";
+		auto rows = transaction.Query(context, "COPY (SELECT " + SQLString(entry.first) + " AS file_path, pos FROM (" +
+		                                           source + ") ORDER BY pos ASC) TO " + SQLString(delete_file.path) +
+		                                           " (FORMAT parquet, RETURN_STATS)");
+		if (rows.size() != 1) {
+			throw InvalidInputException("DuckLake failed to write the delete file " + delete_file.path);
+		}
+		delete_file.delete_count = GetInt(rows[0][1], 0);
+		delete_file.file_size = GetInt(rows[0][2], 0);
+		delete_file.footer_size = GetInt(rows[0][3], 0);
+		row_count += entry.second.size();
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		state.new_deletes[entry.first] = delete_file;
+		state.deleted_from = true;
+	}
+	return row_count;
+}
+
+class DuckLakeDelete final : public VirtualTableModification {
+public:
+	DuckLakeDelete(DuckLakeTransaction &transaction, std::shared_ptr<DLTableState> state)
+	    : transaction(transaction), state(std::move(state)) {
+	}
+
+	void Sink(SinkInput &input) override {
+		auto chunk = input.GetChunk();
+		auto filenames = chunk.GetVector(0);
+		auto positions = chunk.GetVector(1);
+		for (idx_t row = 0; row < chunk.GetRowCount(); row++) {
+			deleted[filenames.GetValue(row).ToText()].push_back(GetInt(positions.GetValue(row)));
+		}
+	}
+
+	void Finalize(FinalizeInput &input) override {
+		input.SetRowCount(WriteDeletes(transaction, input.GetContext(), *state, deleted));
+	}
+
+	DuckLakeTransaction &transaction;
+	std::shared_ptr<DLTableState> state;
+	std::map<std::string, std::vector<int64_t>> deleted;
+};
+
+//! An update: deletes the rows it changes, and writes them anew with the values
+//! assigned
+class DuckLakeUpdate final : public VirtualTableModification {
+public:
+	DuckLakeUpdate(DuckLakeTransaction &transaction, std::shared_ptr<DLTableState> state, std::vector<idx_t> assigned)
+	    : transaction(transaction), state(std::move(state)), assigned(std::move(assigned)) {
+	}
+
+	void Sink(SinkInput &input) override {
+		auto chunk = input.GetChunk();
+		auto count = assigned.size();
+		std::vector<Vector> vectors;
+		for (idx_t i = 0; i < chunk.GetVectorCount(); i++) {
+			vectors.push_back(chunk.GetVector(i));
+		}
+		for (idx_t row = 0; row < chunk.GetRowCount(); row++) {
+			auto &file = rows[vectors[count].GetValue(row).ToText()];
+			auto position = GetInt(vectors[count + 1].GetValue(row));
+			std::string values = "(" + std::to_string(position);
+			for (idx_t i = 0; i < count; i++) {
+				values += ", " + vectors[i].GetValue(row).ToSQLString();
+			}
+			file.first.push_back(position);
+			file.second.push_back(values + ")");
+		}
+	}
+
+	void Finalize(FinalizeInput &input) override {
+		auto &context = input.GetContext();
+		auto &factory = context.GetFactory();
+		auto schema = MakeReaderSchema(factory, state->columns).ToSQLString();
+		std::vector<std::pair<std::string, Value>> field_ids;
+		for (auto &column : state->columns) {
+			field_ids.emplace_back(column.name, MakeFieldId(factory, column));
+		}
+		auto field_id_option = Value::CreateStruct(factory, field_ids).ToSQLString();
+		std::string columns;
+		std::string aliases = "pos";
+		for (idx_t i = 0; i < assigned.size(); i++) {
+			aliases += ", v" + std::to_string(i);
+		}
+		for (idx_t c = 0; c < state->columns.size(); c++) {
+			auto &column = state->columns[c];
+			std::string expression = "r." + SQLIdentifier(column.name);
+			for (idx_t i = 0; i < assigned.size(); i++) {
+				if (assigned[i] == c) {
+					expression = "u.v" + std::to_string(i) + "::" + column.DuckDBType();
+				}
+			}
+			columns += (c == 0 ? "" : ", ") + expression + " AS " + SQLIdentifier(column.name);
+		}
+		CreateDirectories(context, state->path);
+		std::map<std::string, std::vector<int64_t>> deleted;
+		std::vector<DLFile> files;
+		idx_t row_count = 0;
+		for (auto &entry : rows) {
+			std::string values;
+			for (idx_t i = 0; i < entry.second.second.size(); i++) {
+				values += (i == 0 ? "" : ", ") + entry.second.second[i];
+			}
+			auto path = state->path + "ducklake-" + GenerateUUID() + ".parquet";
+			auto result = transaction.Query(
+			    context, "COPY (SELECT " + columns + " FROM read_parquet(" + SQLString(entry.first) +
+			                 ", schema = " + schema + ", file_row_number = true) r JOIN (VALUES " + values + ") u(" +
+			                 aliases + ") ON r.file_row_number = u.pos ORDER BY u.pos ASC) TO " + SQLString(path) +
+			                 " (FORMAT parquet, FIELD_IDS " + field_id_option + ", RETURN_STATS)");
+			if (result.size() != 1) {
+				throw InvalidInputException("DuckLake failed to write the updated rows to " + path);
+			}
+			DLFile file;
+			file.path = path;
+			file.record_count = GetInt(result[0][1], 0);
+			file.file_size = GetInt(result[0][2], 0);
+			file.footer_size = GetInt(result[0][3], 0);
+			files.push_back(std::move(file));
+			row_count += entry.second.first.size();
+			deleted[entry.first] = entry.second.first;
+		}
+		WriteDeletes(transaction, context, *state, deleted);
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		state->new_files.insert(state->new_files.end(), files.begin(), files.end());
+		input.SetRowCount(row_count);
+	}
+
+	DuckLakeTransaction &transaction;
+	std::shared_ptr<DLTableState> state;
+	//! The table column of each assigned column, in the order the batches hold
+	//! them
+	std::vector<idx_t> assigned;
+	//! By data file: the positions updated, and the VALUES row of each
+	std::map<std::string, std::pair<std::vector<int64_t>, std::vector<std::string>>> rows;
+};
+
+} // namespace
+
+std::unique_ptr<VirtualTableModification> DuckLakeTable::BeginModification(ModifyBeginInput &input) {
+	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
+	switch (input.GetKind()) {
+	case Modification::INSERT_ROWS:
+		transaction.CheckWritable("INSERT");
+		if (!input.WritesFiles()) {
+			throw NotImplementedException("DuckLake writes the rows of an INSERT to files only");
+		}
+		return std::make_unique<DuckLakeInsert>(transaction, state);
+	case Modification::DELETE_ROWS:
+		transaction.CheckWritable("DELETE");
+		if (input.IsReturning()) {
+			throw NotImplementedException("DuckLake does not support DELETE ... RETURNING yet");
+		}
+		return std::make_unique<DuckLakeDelete>(transaction, state);
+	case Modification::UPDATE_ROWS: {
+		transaction.CheckWritable("UPDATE");
+		if (input.IsReturning()) {
+			throw NotImplementedException("DuckLake does not support UPDATE ... RETURNING yet");
+		}
+		std::vector<idx_t> assigned;
+		for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+			assigned.push_back(input.GetColumnIndex(i));
+		}
+		return std::make_unique<DuckLakeUpdate>(transaction, state, std::move(assigned));
+	}
+	default:
+		throw NotImplementedException("DuckLake does not support this modification");
+	}
+}
+
+} // namespace ducklake_v2
