@@ -112,6 +112,12 @@ static VirtualTableInfo MakeTableInfo(Factory &factory, DuckLakeDatabase &databa
 		if (column.default_value) {
 			info.SetColumnDefault(i, *column.default_value);
 		}
+		if (column.comment) {
+			info.SetColumnComment(i, *column.comment);
+		}
+	}
+	if (state.comment) {
+		info.SetComment(*state.comment);
 	}
 	info.SetScanFunction(database.scan_function);
 	auto filename = info.AddVirtualColumn("filename", factory.ParseType("VARCHAR"));
@@ -156,6 +162,9 @@ VirtualViewEntry &DuckLakeSchema::GetViewEntry(const std::shared_ptr<DLViewState
 	VirtualViewInfo info(view->name, view->sql);
 	for (auto &alias : view->aliases) {
 		info.AddColumnAlias(alias);
+	}
+	if (view->comment) {
+		info.SetComment(*view->comment);
 	}
 	auto result = std::make_unique<VirtualViewEntry>(*this, info);
 	auto &ref = *result;
@@ -308,6 +317,98 @@ void DuckLakeSchema::PlanCreateTableAs(ModifyPlanInput &input) {
 	transaction.pending_create_table_as_path = directory;
 }
 
+//! The field at `path` (column first) of the columns of a table, or null
+static DLColumn *FindField(std::vector<DLColumn> &columns, const std::vector<std::string_view> &path, idx_t depth = 0) {
+	auto lower = Lower(std::string(path[depth]));
+	for (auto &column : columns) {
+		if (Lower(column.name) == lower) {
+			return depth + 1 == path.size() ? &column : FindField(column.children, path, depth + 1);
+		}
+	}
+	return nullptr;
+}
+
+//! Whether a value of DuckLake type `source` widens losslessly to `target`
+static bool IsWideningPromotion(const std::string &source, const std::string &target) {
+	static const char *const PROMOTIONS[][2] = {
+	    {"int8", "int16"},       {"int8", "int32"},           {"int8", "int64"},      {"int16", "int32"},
+	    {"int16", "int64"},      {"int32", "int64"},          {"uint8", "uint16"},    {"uint8", "uint32"},
+	    {"uint8", "uint64"},     {"uint8", "int16"},          {"uint8", "int32"},     {"uint8", "int64"},
+	    {"uint16", "uint32"},    {"uint16", "uint64"},        {"uint16", "int32"},    {"uint16", "int64"},
+	    {"uint32", "uint64"},    {"uint32", "int64"},         {"int8", "int128"},     {"int16", "int128"},
+	    {"int32", "int128"},     {"int64", "int128"},         {"uint8", "int128"},    {"uint16", "int128"},
+	    {"uint32", "int128"},    {"uint64", "int128"},        {"uint8", "uint128"},   {"uint16", "uint128"},
+	    {"uint32", "uint128"},   {"uint64", "uint128"},       {"float32", "float64"}, {"date", "timestamp"},
+	    {"date", "timestamptz"}, {"timestamp", "timestamptz"}};
+	for (auto &promotion : PROMOTIONS) {
+		if (source == promotion[0] && target == promotion[1]) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Changes `column` to `type`: the fields that stay keep their ids (matched by name), new ones are numbered from
+//! next_id and the others are dropped. Returns whether anything changed.
+static bool EvolveColumn(DLColumn &column, const LogicalType &type, int64_t &next_id) {
+	auto new_type = ToDuckLakeType(type);
+	auto type_id = type.GetTypeId();
+	bool nested = type_id == LogicalTypeId::STRUCT || type_id == LogicalTypeId::LIST || type_id == LogicalTypeId::MAP;
+	if (nested != !column.children.empty() || (nested && new_type != column.type)) {
+		throw InvalidInputException("Cannot change type of column " + column.name + " from " + column.DuckDBType() +
+		                            " to " + type.ToText());
+	}
+	if (!nested) {
+		if (new_type == column.type) {
+			return false;
+		}
+		if (!IsWideningPromotion(column.type, new_type)) {
+			throw InvalidInputException("Cannot change type of column " + column.name + " from " + column.DuckDBType() +
+			                            " to " + type.ToText() + " - only widening type promotions are allowed");
+		}
+		column.type = new_type;
+		return true;
+	}
+	bool changed = false;
+	if (type_id == LogicalTypeId::LIST) {
+		return EvolveColumn(column.children[0], type.GetListChildType(), next_id);
+	}
+	if (type_id == LogicalTypeId::MAP) {
+		changed = EvolveColumn(column.children[0], type.GetMapKeyType(), next_id);
+		return EvolveColumn(column.children[1], type.GetMapValueType(), next_id) || changed;
+	}
+	// the existing fields keep their order, and new fields go after them
+	std::vector<DLColumn> children;
+	std::vector<DLColumn> new_children;
+	std::vector<bool> kept(column.children.size(), false);
+	for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
+		auto name = type.GetStructChildName(i);
+		auto lower = Lower(name);
+		auto existing = std::find_if(column.children.begin(), column.children.end(),
+		                             [&](const DLColumn &child) { return Lower(child.name) == lower; });
+		if (existing == column.children.end()) {
+			new_children.push_back(MakeColumn(name, type.GetStructChildType(i), next_id));
+			changed = true;
+			continue;
+		}
+		auto index = static_cast<idx_t>(existing - column.children.begin());
+		kept[index] = true;
+		changed = EvolveColumn(*existing, type.GetStructChildType(i), next_id) || changed;
+	}
+	for (idx_t i = 0; i < column.children.size(); i++) {
+		if (kept[i]) {
+			children.push_back(std::move(column.children[i]));
+		} else {
+			changed = true;
+		}
+	}
+	for (auto &child : new_children) {
+		children.push_back(std::move(child));
+	}
+	column.children = std::move(children);
+	return changed;
+}
+
 void DuckLakeSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
 	transaction.CheckWritable("ALTER TABLE");
@@ -322,7 +423,17 @@ void DuckLakeSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input
 		throw InvalidInputException("Table \"" + state_table.name + "\" does not have a column named \"" +
 		                            std::string(name) + "\"");
 	};
-	switch (input.GetKind()) {
+	auto find_field = [&]() -> DLColumn & {
+		auto path = input.GetColumnPath();
+		auto field = FindField(state_table.columns, path);
+		if (!field) {
+			throw InvalidInputException("Table \"" + state_table.name + "\" has no field \"" +
+			                            std::string(path.back()) + "\"");
+		}
+		return *field;
+	};
+	auto kind = input.GetKind();
+	switch (kind) {
 	case Alteration::RENAME_TABLE:
 		state_table.name = std::string(input.GetNewName());
 		break;
@@ -346,11 +457,137 @@ void DuckLakeSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input
 		state_table.columns.erase(state_table.columns.begin() + static_cast<std::ptrdiff_t>(index));
 		break;
 	}
+	case Alteration::SET_COLUMN_TYPE: {
+		if (input.GetUsingExpression()) {
+			throw NotImplementedException("Column type cannot be modified using an expression");
+		}
+		auto &column = find_field();
+		auto evolved = column;
+		if (!EvolveColumn(evolved, input.GetColumnType(), state_table.next_column_id)) {
+			return;
+		}
+		column = std::move(evolved);
+		break;
+	}
+	case Alteration::SET_COLUMN_DEFAULT: {
+		auto &column = find_field();
+		auto default_value = input.GetColumnDefault();
+		if (default_value) {
+			column.default_value = std::string(*default_value);
+		} else {
+			column.default_value.reset();
+		}
+		break;
+	}
+	case Alteration::SET_COLUMN_NOT_NULL:
+	case Alteration::DROP_COLUMN_NOT_NULL: {
+		bool not_null = kind == Alteration::SET_COLUMN_NOT_NULL;
+		if (input.GetColumnPath().size() > 1) {
+			throw NotImplementedException(std::string(not_null ? "Setting" : "Dropping") +
+			                              " a NOT NULL constraint on a nested field is not yet supported");
+		}
+		auto &column = find_field();
+		if (column.nulls_allowed != not_null) {
+			return;
+		}
+		if (not_null) {
+			auto conn = input.GetContext().ConnectInTransaction();
+			auto &database = GetDuckLakeDatabase();
+			auto rows = FetchAll(conn.Execute("SELECT count(*) FROM " + SQLIdentifier(database.name) + "." +
+			                                  SQLIdentifier(state->name) + "." + SQLIdentifier(state_table.name) +
+			                                  " WHERE " + SQLIdentifier(column.name) + " IS NULL"));
+			if (GetInt(rows[0][0], 0) > 0) {
+				throw InvalidInputException("Cannot SET NOT NULL on column " + column.name +
+				                            " - the column has NULL values");
+			}
+		}
+		column.nulls_allowed = !not_null;
+		break;
+	}
+	case Alteration::ADD_FIELD: {
+		auto &parent = find_field();
+		auto field = MakeColumn(std::string(input.GetNewName()), input.GetColumnType(), state_table.next_column_id);
+		if (auto default_value = input.GetColumnDefault()) {
+			field.default_value = std::string(*default_value);
+			field.initial_default = std::string(*default_value);
+		}
+		parent.children.push_back(std::move(field));
+		break;
+	}
+	case Alteration::DROP_FIELD: {
+		auto path = input.GetColumnPath();
+		auto parent_path = path;
+		parent_path.pop_back();
+		auto parent = FindField(state_table.columns, parent_path);
+		auto lower = Lower(std::string(path.back()));
+		bool found = false;
+		for (idx_t i = 0; parent && i < parent->children.size(); i++) {
+			if (Lower(parent->children[i].name) == lower) {
+				parent->children.erase(parent->children.begin() + static_cast<std::ptrdiff_t>(i));
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			throw InvalidInputException("Table \"" + state_table.name + "\" has no field \"" +
+			                            std::string(path.back()) + "\"");
+		}
+		break;
+	}
+	case Alteration::RENAME_FIELD:
+		find_field().name = std::string(input.GetNewName());
+		break;
 	default:
-		throw NotImplementedException("DuckLake does not support this ALTER TABLE");
+		throw NotImplementedException("DuckLake on the stable C++ API does not support this ALTER TABLE yet");
 	}
 	state_table.altered = true;
 	Invalidate(&state_table);
+}
+
+//! Keeps the comment a COMMENT ON sets, written with the commit
+void DuckLakeSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &input) {
+	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
+	transaction.CheckWritable("COMMENT ON");
+	auto &catalog = transaction.GetCatalog(input.GetContext());
+	std::optional<std::string> comment;
+	if (auto text = input.GetComment()) {
+		comment = std::string(*text);
+	}
+	auto column_name = input.GetColumnName();
+	for (auto &state_table : catalog.tables) {
+		auto found = entries.find(state_table.get());
+		if (found == entries.end() || found->second.get() != &entry) {
+			continue;
+		}
+		if (column_name) {
+			auto lower = Lower(std::string(*column_name));
+			for (auto &column : state_table->columns) {
+				if (Lower(column.name) == lower) {
+					column.comment = comment;
+					column.comment_changed = true;
+				}
+			}
+		} else {
+			state_table->comment = comment;
+			state_table->comment_changed = true;
+		}
+		Invalidate(state_table.get());
+		return;
+	}
+	for (auto &state_view : catalog.views) {
+		auto found = entries.find(state_view.get());
+		if (found == entries.end() || found->second.get() != &entry) {
+			continue;
+		}
+		if (column_name) {
+			throw InvalidInputException("DuckLake 1.0 does not support COMMENT ON COLUMN for views");
+		}
+		state_view->comment = comment;
+		state_view->comment_changed = true;
+		Invalidate(state_view.get());
+		return;
+	}
+	throw InvalidInputException("DuckLake entry \"" + std::string(entry.GetName()) + "\" is not of this transaction");
 }
 
 //===--------------------------------------------------------------------===//
@@ -377,33 +614,14 @@ Connection &DuckLakeTransaction::GetConnection(Context &context) {
 	return *conn;
 }
 
-//! Set while this thread runs a metadata query: a failed lookup in it lists the
-//! schemas of every catalog, and the DuckLake catalogs must not then start
-//! metadata queries of their own
-static thread_local idx_t metadata_query_depth = 0;
-
-MetadataQueryScope::MetadataQueryScope() {
-	metadata_query_depth++;
-}
-
-MetadataQueryScope::~MetadataQueryScope() {
-	metadata_query_depth--;
-}
-
-bool MetadataQueryScope::Active() {
-	return metadata_query_depth > 0;
-}
-
 std::vector<std::vector<Value>> DuckLakeTransaction::Query(Context &context, const std::string &sql) {
 	auto &connection = GetConnection(context);
-	MetadataQueryScope scope;
 	return FetchAll(connection.Execute(database.Format(sql)));
 }
 
 std::vector<std::vector<Value>> DuckLakeTransaction::Query(Context &context, const std::string &sql,
                                                            const std::vector<Value> &params) {
 	auto &connection = GetConnection(context);
-	MetadataQueryScope scope;
 	auto statement = connection.ParseSQL(database.Format(sql)).Next();
 	return FetchAll(connection.Execute(statement, params));
 }
@@ -474,6 +692,18 @@ static std::vector<DLColumn> BuildColumns(std::vector<std::pair<int64_t, DLColum
 		}
 	}
 	return result;
+}
+
+static DLColumn *FindColumnById(std::vector<DLColumn> &columns, int64_t id) {
+	for (auto &column : columns) {
+		if (column.id == id) {
+			return &column;
+		}
+		if (auto child = FindColumnById(column.children, id)) {
+			return child;
+		}
+	}
+	return nullptr;
 }
 
 void DuckLakeTransaction::LoadCatalog(Context &context, DLCatalogState &state, int64_t at_snapshot) {
@@ -577,6 +807,33 @@ void DuckLakeTransaction::LoadCatalog(Context &context, DLCatalogState &state, i
 		}
 		state.views.push_back(view);
 	}
+	// comments are the tags named comment
+	std::map<int64_t, std::optional<std::string> *> commented;
+	for (auto &table : state.tables) {
+		commented[table->id] = &table->comment;
+	}
+	for (auto &view : state.views) {
+		commented[view->id] = &view->comment;
+	}
+	for (auto &row : Query(context, "SELECT object_id, value FROM {METADATA_CATALOG}.ducklake_tag WHERE" + filter +
+	                                    "AND key = 'comment' ORDER BY object_id ASC")) {
+		auto entry = commented.find(GetInt(row[0]));
+		if (entry != commented.end() && !row[1].IsNull()) {
+			*entry->second = GetText(row[1]);
+		}
+	}
+	for (auto &row : Query(context, "SELECT table_id, column_id, value FROM {METADATA_CATALOG}.ducklake_column_tag "
+	                                "WHERE" +
+	                                    filter + "AND key = 'comment' ORDER BY table_id ASC, column_id ASC")) {
+		auto table = tables.find(GetInt(row[0]));
+		if (table == tables.end() || row[2].IsNull()) {
+			continue;
+		}
+		auto column = FindColumnById(table->second->columns, GetInt(row[1]));
+		if (column) {
+			column->comment = GetText(row[2]);
+		}
+	}
 }
 
 DLCatalogState &DuckLakeTransaction::GetCatalog(Context &context) {
@@ -658,6 +915,43 @@ DuckLakeSchema &DuckLakeTransaction::GetSchemaEntry(const std::shared_ptr<DLSche
 	return *entry;
 }
 
+static bool HasColumnCommentChanges(const std::vector<DLColumn> &columns) {
+	for (auto &column : columns) {
+		if (column.comment_changed || HasColumnCommentChanges(column.children)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Ends the comment tag of an object and writes the new one
+static void WriteCommentTag(std::string &sql, const std::string &snap, const std::string &object_id,
+                            const std::optional<std::string> &comment) {
+	sql += "UPDATE {METADATA_CATALOG}.ducklake_tag SET end_snapshot = " + snap + " WHERE object_id = " + object_id +
+	       " AND key = 'comment' AND end_snapshot IS NULL;\n";
+	if (comment) {
+		sql += "INSERT INTO {METADATA_CATALOG}.ducklake_tag VALUES (" + object_id + ", " + snap +
+		       ", NULL, 'comment', " + SQLString(*comment) + ");\n";
+	}
+}
+
+static void WriteColumnCommentTags(std::string &sql, const std::string &snap, const std::string &table_id,
+                                   const std::vector<DLColumn> &columns) {
+	for (auto &column : columns) {
+		if (column.comment_changed) {
+			auto column_id = std::to_string(column.id);
+			sql += "UPDATE {METADATA_CATALOG}.ducklake_column_tag SET end_snapshot = " + snap +
+			       " WHERE table_id = " + table_id + " AND column_id = " + column_id +
+			       " AND key = 'comment' AND end_snapshot IS NULL;\n";
+			if (column.comment) {
+				sql += "INSERT INTO {METADATA_CATALOG}.ducklake_column_tag VALUES (" + table_id + ", " + column_id +
+				       ", " + snap + ", NULL, 'comment', " + SQLString(*column.comment) + ");\n";
+			}
+		}
+		WriteColumnCommentTags(sql, snap, table_id, column.children);
+	}
+}
+
 bool DuckLakeTransaction::HasChanges() const {
 	if (!catalog) {
 		return false;
@@ -671,13 +965,13 @@ bool DuckLakeTransaction::HasChanges() const {
 		if (table->created && table->dropped) {
 			continue;
 		}
-		if (table->created || table->dropped || table->altered || !table->new_files.empty() ||
-		    !table->new_deletes.empty()) {
+		if (table->created || table->dropped || table->altered || table->comment_changed ||
+		    HasColumnCommentChanges(table->columns) || !table->new_files.empty() || !table->new_deletes.empty()) {
 			return true;
 		}
 	}
 	for (auto &view : catalog->views) {
-		if (view->created != view->dropped) {
+		if (view->created != view->dropped || (view->comment_changed && !view->dropped)) {
 			return true;
 		}
 	}
@@ -801,6 +1095,13 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 			sql += "UPDATE {METADATA_CATALOG}.ducklake_view SET end_snapshot = " + snap +
 			       " WHERE view_id = " + std::to_string(view->id) + " AND end_snapshot IS NULL;\n";
 		}
+		if (view->comment_changed && !view->dropped) {
+			schema_changed = true;
+			if (!view->created) {
+				changes.push_back("altered_view:" + std::to_string(view->id));
+			}
+			WriteCommentTag(sql, snap, std::to_string(view->id), view->comment);
+		}
 	}
 	for (auto &table : catalog->tables) {
 		if (table->created && table->dropped) {
@@ -835,6 +1136,16 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 			       "::UUID, " + snap + ", NULL, " + std::to_string(table->schema->id) + ", " + SQLString(table->name) +
 			       ", " + SQLString(table->stored_path) + ", true);\n";
 			WriteColumns(sql, table->id, snapshot_id, table->columns, -1);
+		}
+		if (table->comment_changed || HasColumnCommentChanges(table->columns)) {
+			schema_changed = true;
+			if (!table->created && !table->altered) {
+				changes.push_back("altered_table:" + table_id);
+			}
+			if (table->comment_changed) {
+				WriteCommentTag(sql, snap, table_id, table->comment);
+			}
+			WriteColumnCommentTags(sql, snap, table_id, table->columns);
 		}
 		if (!table->new_files.empty()) {
 			changes.push_back("inserted_into_table:" + table_id);
@@ -933,7 +1244,6 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 		sql += "INSERT INTO {METADATA_CATALOG}.ducklake_schema_versions VALUES (" + snap + ", " +
 		       std::to_string(schema_version) + ", NULL);\n";
 	}
-	MetadataQueryScope scope;
 	ExecuteAll(*conn, database.Format(sql));
 }
 
@@ -989,6 +1299,16 @@ void DuckLakeDatabase::Initialize(Connection &conn, VirtualCatalog::AttachInput 
 		}
 	}
 	auto meta_type = GetTextOption(input, "meta_type");
+	// the other options named meta_<option> are options of the metadata database
+	std::vector<std::string> metadata_options;
+	for (auto option_name : input.GetOptionNames()) {
+		auto option = Lower(std::string(option_name));
+		if (option.rfind("meta_", 0) != 0 || option == "meta_type") {
+			continue;
+		}
+		auto value = input.GetOption(option_name);
+		metadata_options.push_back(SQLIdentifier(option.substr(5)) + " " + value->ToSQLString());
+	}
 
 	// attach the metadata database, unless it is attached already
 	auto attached = FetchAll(
@@ -1017,6 +1337,7 @@ void DuckLakeDatabase::Initialize(Connection &conn, VirtualCatalog::AttachInput 
 		if (read_only) {
 			options.push_back("READ_ONLY");
 		}
+		options.insert(options.end(), metadata_options.begin(), metadata_options.end());
 		std::string option_list;
 		for (idx_t i = 0; i < options.size(); i++) {
 			option_list += (i == 0 ? " (" : ", ") + options[i];
@@ -1144,9 +1465,6 @@ std::unique_ptr<VirtualCatalogTransaction> DuckLakeDatabase::BeginTransaction(Be
 }
 
 VirtualSchemaEntry *DuckLakeDatabase::FindSchema(SchemaFindInput &input) {
-	if (MetadataQueryScope::Active()) {
-		return nullptr;
-	}
 	auto &context = input.GetContext();
 	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
 	auto at_clause = input.GetAtClause();
@@ -1161,9 +1479,6 @@ VirtualSchemaEntry *DuckLakeDatabase::FindSchema(SchemaFindInput &input) {
 }
 
 void DuckLakeDatabase::ListSchemas(SchemaListInput &input) {
-	if (MetadataQueryScope::Active()) {
-		return;
-	}
 	auto &context = input.GetContext();
 	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
 	auto &catalog = transaction.GetCatalog(context);

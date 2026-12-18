@@ -62,6 +62,9 @@ struct DLColumn {
 	bool nulls_allowed = true;
 	std::optional<std::string> default_value;
 	std::optional<std::string> initial_default;
+	std::optional<std::string> comment;
+	//! Whether the transaction set the comment
+	bool comment_changed = false;
 	std::vector<DLColumn> children;
 
 	//! The DuckDB type of the column, as SQL
@@ -125,6 +128,9 @@ struct DLTableState {
 	bool files_loaded = false;
 	std::vector<DLFile> files;
 
+	std::optional<std::string> comment;
+	bool comment_changed = false;
+
 	bool created = false;
 	bool dropped = false;
 	bool altered = false;
@@ -141,6 +147,8 @@ struct DLViewState {
 	std::string name;
 	std::string sql;
 	std::vector<std::string> aliases;
+	std::optional<std::string> comment;
+	bool comment_changed = false;
 	bool created = false;
 	bool dropped = false;
 };
@@ -195,6 +203,7 @@ public:
 	void DropView(VirtualViewEntry &view, ViewDropInput &input) override;
 	void PlanCreateTableAs(ModifyPlanInput &input) override;
 	void AlterTable(VirtualTableEntry &table, TableAlterInput &input) override;
+	void SetComment(VirtualCatalogEntry &entry, CommentInput &input) override;
 
 	DuckLakeDatabase &GetDuckLakeDatabase();
 	//! The entry of a table or view state, built once per transaction (and again
@@ -264,14 +273,6 @@ private:
 	std::map<int64_t, std::unique_ptr<DLCatalogState>> catalogs_at;
 	std::map<const DLSchemaState *, std::unique_ptr<DuckLakeSchema>> schema_entries;
 	std::vector<std::unique_ptr<DuckLakeSchema>> graveyard;
-};
-
-//! Marks the metadata queries this thread runs
-class MetadataQueryScope {
-public:
-	MetadataQueryScope();
-	~MetadataQueryScope();
-	static bool Active();
 };
 
 //===--------------------------------------------------------------------===//
