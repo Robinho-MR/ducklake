@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -84,6 +85,9 @@ struct DLFile {
 	int64_t file_size = 0;
 	int64_t footer_size = 0;
 	int64_t row_id_start = 0;
+	//! For a compacted file holding the rows of several snapshots: the newest
+	//! of them, while its rows record their own
+	int64_t partial_max = -1;
 	//! The delete file of the file, if any
 	int64_t delete_file_id = -1;
 	std::string delete_path;
@@ -305,12 +309,17 @@ public:
 	//! The directory the files of a CREATE TABLE ... AS were written to, for the
 	//! table it creates
 	std::string pending_create_table_as_path;
+	//! The files the compaction functions of this transaction wrote
+	std::set<int64_t> compacted_files;
 
 private:
 	Connection &GetConnection(Context &context);
 	void LoadCatalog(Context &context, DLCatalogState &state, int64_t snapshot);
 	void LoadFiles(Context &context, DLTableState &table);
 	bool HasChanges() const;
+	//! Whether the transaction only appends files to tables, so it can retry on a
+	//! newer snapshot
+	bool IsAppendOnly() const;
 	void WriteCommit(Context &context);
 
 private:
@@ -339,6 +348,12 @@ public:
 	//! The query with {METADATA_CATALOG} replaced by the metadata catalog (and
 	//! schema)
 	std::string Format(const std::string &sql) const;
+	//! The newest snapshot committed through this attachment, if any
+	std::optional<int64_t> GetLastCommit();
+	void SetLastCommit(int64_t snapshot_id);
+
+	std::mutex last_commit_lock;
+	std::optional<int64_t> last_commit;
 	//! The DuckLake attached under a name
 	static DuckLakeDatabase &Find(Context &context, const std::string &name);
 
@@ -360,16 +375,55 @@ private:
 //===--------------------------------------------------------------------===//
 // Scans and writes
 //===--------------------------------------------------------------------===//
+//! The columns a rewritten file may hold next to the table's: the snapshot
+//! and the row id of each row, by their reserved field ids
+constexpr int64_t SNAPSHOT_ID_FIELD_ID = 2147483539;
+constexpr int64_t ROW_ID_FIELD_ID = 2147483540;
+constexpr const char *SNAPSHOT_ID_COLUMN = "_ducklake_internal_snapshot_id";
+constexpr const char *ROW_ID_COLUMN = "_ducklake_internal_row_id";
+
+//===--------------------------------------------------------------------===//
+// Writes
+//===--------------------------------------------------------------------===//
 TableFunction MakeScanFunction(Factory &factory);
 //! The `schema` option of the reader: the columns of a table by field id
 Value MakeReaderSchema(Factory &factory, const std::vector<DLColumn> &columns);
 //! Declares that an insert writes parquet files with the field ids of the
 //! columns to a directory
-void PlanParquetWrite(ModifyPlanInput &input, Context &context, const std::string &directory,
-                      const std::vector<DLColumn> &columns);
+void PlanParquetWrite(ModifyPlanInput &input, Context &context, DuckLakeTransaction &transaction,
+                      const std::string &directory, const std::vector<DLColumn> &columns, int64_t schema_id,
+                      int64_t table_id);
+//! The value of a DuckLake option for a table, its schema or globally, in
+//! that order, as the transaction sees it
+std::optional<std::string> GetTableOption(DuckLakeTransaction &transaction, Context &context, const std::string &key,
+                                          int64_t schema_id, int64_t table_id);
 //! Creates a directory and its parents
 void CreateDirectories(Context &context, const std::string &path);
 
+//! The field id of a column, as the FIELD_IDS option of a parquet write
+//! takes it
+Value MakeFieldId(Factory &factory, const DLColumn &column);
+
+//===--------------------------------------------------------------------===//
+// Functions
+//===--------------------------------------------------------------------===//
+//! The absolute path of a file of a metadata row aliased `file`, resolved
+//! through the paths of the schema `s` and table `t` it belongs to
+std::string FilePathSQL(const std::string &data_path, const std::string &file);
+std::string CatalogArgument(TableFunction::BindReplaceInput &input);
+std::optional<std::string> NamedArgument(TableFunction::BindReplaceInput &input, const std::string &name);
+//! The rows of ducklake_snapshots() for the snapshots of a relation
+std::string SnapshotsSQL(const std::string &snapshots);
+//! Registers a function that is replaced by a query when it is bound. Named
+//! parameters are "name" (VARCHAR) or "name TYPE".
+void RegisterBindReplace(Extension &extension, Factory &factory, const std::string &name,
+                         TableFunction::BindReplaceCallback callback, idx_t positional,
+                         const std::vector<std::string> &named = {}, const std::vector<std::string> &types = {});
+void RegisterMaintenanceFunctions(Extension &extension, Factory &factory);
+//! Checks the value of a DuckLake option, and returns it as stored
+std::string NormalizeOption(Connection &conn, const std::string &option, const Value &value);
+//! Parses a size such as 512MB or 10KiB into bytes
+int64_t ParseSize(const std::string &text);
 void RegisterFunctions(Extension &extension, Factory &factory);
 
 } // namespace ducklake_v2

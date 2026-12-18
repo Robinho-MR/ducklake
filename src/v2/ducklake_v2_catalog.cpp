@@ -1,5 +1,7 @@
 #include "ducklake_v2.hpp"
 
+#include <chrono>
+#include <thread>
 #include <regex>
 
 #include <algorithm>
@@ -530,7 +532,7 @@ void DuckLakeSchema::PlanCreateTableAs(ModifyPlanInput &input) {
 	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
 		columns.push_back(MakeColumn(std::string(input.GetColumnName(i)), input.GetColumnType(i), next_id));
 	}
-	PlanParquetWrite(input, context, directory, columns);
+	PlanParquetWrite(input, context, transaction, directory, columns, state->id, -1);
 	transaction.pending_create_table_as_path = directory;
 }
 
@@ -1136,7 +1138,7 @@ void DuckLakeTransaction::LoadFiles(Context &context, DLTableState &table) {
 	                           "d.record_count, d.file_size_bytes, "
 	                           "d.footer_size, d.row_id_start, del.delete_file_id, del.path, "
 	                           "del.path_is_relative, "
-	                           "del.delete_count FROM (SELECT * FROM "
+	                           "del.delete_count, d.partial_max FROM (SELECT * FROM "
 	                           "{METADATA_CATALOG}.ducklake_data_file WHERE table_id = " +
 	                               std::to_string(table.id) + " AND" + filter +
 	                               ") d LEFT JOIN (SELECT * FROM "
@@ -1158,6 +1160,7 @@ void DuckLakeTransaction::LoadFiles(Context &context, DLTableState &table) {
 			file.delete_path = ResolvePath(table.path, GetText(row[8]), row[9].IsNull() || GetText(row[9]) == "true");
 			file.delete_count = GetInt(row[10], 0);
 		}
+		file.partial_max = GetInt(row[11], -1);
 		table.files.push_back(std::move(file));
 	}
 	table.files_loaded = true;
@@ -1258,20 +1261,88 @@ void DuckLakeTransaction::Commit(Context &context) {
 	if (!conn) {
 		return;
 	}
-	try {
-		if (HasChanges()) {
-			WriteCommit(context);
-		}
-		conn->Execute("COMMIT").Drain();
-	} catch (...) {
+	int64_t attempt = 0;
+	double wait_ms = 0;
+	auto has_changes = HasChanges();
+	while (true) {
 		try {
-			conn->Execute("ROLLBACK").Drain();
-		} catch (...) {
+			if (has_changes) {
+				WriteCommit(context);
+			}
+			conn->Execute("COMMIT").Drain();
+			if (has_changes) {
+				database.SetLastCommit(snapshot.id + 1);
+			}
+			break;
+		} catch (std::exception &ex) {
+			auto &config = context.GetConfig();
+			auto max_retries = GetInt(config.GetOption("ducklake_max_retry_count").value, 10);
+			if (attempt == 0) {
+				wait_ms = std::stod(config.GetOption("ducklake_retry_wait_ms").value.ToText());
+			}
+			std::string message = ex.what();
+			bool conflict =
+			    message.find("onflict") != std::string::npos || message.find("Duplicate key") != std::string::npos;
+			if (!conflict || !IsAppendOnly() || attempt >= max_retries) {
+				try {
+					conn->Execute("ROLLBACK").Drain();
+				} catch (...) {
+				}
+				conn.reset();
+				throw;
+			}
+			// another transaction committed first: append on top of its snapshot
+			try {
+				conn->Execute("ROLLBACK").Drain();
+			} catch (...) {
+			}
+			conn.reset();
+			std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(wait_ms * 1000)));
+			wait_ms *= std::stod(config.GetOption("ducklake_retry_backoff").value.ToText());
+			attempt++;
+			snapshot_loaded = false;
+			GetSnapshot(context);
 		}
-		conn.reset();
-		throw;
 	}
 	conn.reset();
+}
+
+std::optional<int64_t> DuckLakeDatabase::GetLastCommit() {
+	std::lock_guard<std::mutex> guard(last_commit_lock);
+	return last_commit;
+}
+
+void DuckLakeDatabase::SetLastCommit(int64_t snapshot_id) {
+	std::lock_guard<std::mutex> guard(last_commit_lock);
+	last_commit = std::max(last_commit.value_or(snapshot_id), snapshot_id);
+}
+
+bool DuckLakeTransaction::IsAppendOnly() const {
+	if (!catalog) {
+		return true;
+	}
+	for (auto &schema : catalog->schemas) {
+		if (schema->created || schema->dropped) {
+			return false;
+		}
+	}
+	for (auto &table : catalog->tables) {
+		if (table->created || table->dropped || table->altered || table->comment_changed ||
+		    HasColumnCommentChanges(table->columns) || !table->new_deletes.empty()) {
+			return false;
+		}
+	}
+	for (auto &view : catalog->views) {
+		if (view->created || view->dropped || view->comment_changed) {
+			return false;
+		}
+	}
+	for (auto &macro : catalog->macros) {
+		if (macro->created || macro->dropped) {
+			return false;
+		}
+	}
+	return true;
 }
 
 void DuckLakeTransaction::Rollback(Context &context) {

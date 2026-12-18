@@ -20,7 +20,8 @@ set(DUCKLAKE_INCLUDE_DIRS ${CMAKE_CURRENT_LIST_DIR}/src/v2/include
 
 set(DUCKLAKE_EXTENSION_FILES
     src/v2/ducklake_v2_catalog.cpp src/v2/ducklake_v2_extension.cpp
-    src/v2/ducklake_v2_scan.cpp src/v2/ducklake_v2_util.cpp)
+    src/v2/ducklake_v2_maintenance.cpp src/v2/ducklake_v2_scan.cpp
+    src/v2/ducklake_v2_util.cpp)
 
 build_static_extension_capi_unstable(ducklake "" ${DUCKLAKE_EXTENSION_FILES})
 target_include_directories(ducklake_extension PRIVATE ${DUCKLAKE_INCLUDE_DIRS})
