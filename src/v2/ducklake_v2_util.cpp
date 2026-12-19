@@ -215,3 +215,14 @@ std::string GetText(const Value &value) {
 }
 
 } // namespace ducklake_v2
+
+namespace ducklake_v2 {
+
+std::string ReplaceText(std::string text, const std::string &from, const std::string &to) {
+	for (auto pos = text.find(from); pos != std::string::npos; pos = text.find(from, pos + to.size())) {
+		text.replace(pos, from.size(), to);
+	}
+	return text;
+}
+
+} // namespace ducklake_v2

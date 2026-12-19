@@ -43,6 +43,10 @@ std::string ToDuckLakeType(const LogicalType &type);
 //! int32
 std::string FromDuckLakeType(const std::string &type);
 
+//! The text with every occurrence of `from` replaced by `to`
+std::string ReplaceText(std::string text, const std::string &from, const std::string &to);
+//! Whether the metadata of a DuckLake version migrates to this version
+bool IsMigratableVersion(const std::string &version);
 //! Runs every statement of a SQL string
 void ExecuteAll(Connection &conn, const std::string &sql);
 //! Reads every row of a query result as values
@@ -76,6 +80,35 @@ struct DLColumn {
 //! nested fields from next_id
 DLColumn MakeColumn(const std::string &name, const LogicalType &type, int64_t &next_id);
 
+//! A partition key of a table: a transform of a top-level column, e.g.
+//! identity, year or bucket(4)
+struct DLPartitionField {
+	int64_t column_id = 0;
+	std::string transform;
+
+	bool operator==(const DLPartitionField &other) const {
+		return column_id == other.column_id && transform == other.transform;
+	}
+};
+
+//! A sort key of a table, as ducklake_sort_expression stores it
+struct DLSortField {
+	std::string expression;
+	//! ASC or DESC
+	std::string direction = "ASC";
+	//! NULLS_FIRST or NULLS_LAST
+	std::string null_order = "NULLS_LAST";
+
+	bool operator==(const DLSortField &other) const {
+		return expression == other.expression && direction == other.direction && null_order == other.null_order;
+	}
+};
+
+//! A file partition id that stands for the first spec the transaction set,
+//! whose id the commit assigns; the n-th spec it set is PENDING_PARTITION_ID -
+//! n
+constexpr int64_t PENDING_PARTITION_ID = -2;
+
 //! A data file of a table
 struct DLFile {
 	//! The id in the metadata; -1 for a file the transaction wrote
@@ -92,13 +125,20 @@ struct DLFile {
 	int64_t delete_file_id = -1;
 	std::string delete_path;
 	int64_t delete_count = 0;
-	//! The statistics the writer reported: by quoted column path, then by name
-	std::map<std::string, std::map<std::string, std::string>> column_statistics;
+	//! The statistics of the leaf columns: by column id, then by name, e.g. min,
+	//! max, null_count, contains_nan
+	std::map<int64_t, std::map<std::string, std::string>> column_statistics;
+	//! The partition spec the file was written with; -1 for none
+	int64_t partition_id = -1;
+	//! The value of each partition key, by key index; nothing for NULL
+	std::vector<std::optional<std::string>> partition_values;
 };
 
 //! A delete file the transaction wrote, holding every row deleted from a data
 //! file
 struct DLNewDelete {
+	//! Empty when every row of a committed file is deleted: the commit then ends
+	//! the file, as the original does
 	std::string path;
 	int64_t delete_count = 0;
 	int64_t file_size = 0;
@@ -135,9 +175,60 @@ struct DLTableState {
 	std::optional<std::string> comment;
 	bool comment_changed = false;
 
+	//! The partition keys; empty when the table is not partitioned
+	std::vector<DLPartitionField> partition;
+	//! The id of the partition spec in the metadata; -1 for none or a new one
+	int64_t partition_id = -1;
+	bool partition_changed = false;
+	//! The specs the transaction set, in order: the last is `partition`
+	std::vector<std::vector<DLPartitionField>> partition_specs;
+	//! The spec and its id before the transaction changed it
+	std::vector<DLPartitionField> committed_partition;
+	int64_t committed_partition_id = -1;
+	//! The ids the commit gave partition_specs
+	std::vector<int64_t> partition_spec_ids;
+	std::vector<DLSortField> sort;
+	int64_t sort_id = -1;
+	bool sort_changed = false;
+	std::vector<DLSortField> committed_sort;
+	//! The name and columns before the transaction altered the table
+	bool committed_saved = false;
+	std::string committed_name;
+	std::vector<DLColumn> committed_columns;
+
+	//! The partition id files written now get
+	int64_t WritePartitionId() const {
+		if (!partition_changed) {
+			return partition_id;
+		}
+		return PENDING_PARTITION_ID - static_cast<int64_t>(partition_specs.size()) + 1;
+	}
+	//! Sets the partitioning, keeping the spec and id the transaction began with
+	void SetPartition(std::vector<DLPartitionField> new_partition) {
+		if (!partition_changed) {
+			committed_partition = partition;
+			committed_partition_id = partition_id;
+			partition_changed = true;
+		}
+		partition = std::move(new_partition);
+		partition_specs.push_back(partition);
+	}
+	void SetSort(std::vector<DLSortField> new_sort) {
+		if (!sort_changed) {
+			committed_sort = sort;
+			sort_changed = true;
+		}
+		sort = std::move(new_sort);
+	}
+	//! The table options the transaction set (a value) or reset (nothing)
+	std::map<std::string, std::optional<std::string>> pending_options;
+
 	bool created = false;
 	bool dropped = false;
 	bool altered = false;
+	//! Whether the transaction changed the columns or the partitioning, which
+	//! gives the table a new schema version
+	bool schema_version_changed = false;
 	bool deleted_from = false;
 	std::vector<DLFile> new_files;
 	//! By the path of the data file
@@ -320,6 +411,10 @@ private:
 	//! Whether the transaction only appends files to tables, so it can retry on a
 	//! newer snapshot
 	bool IsAppendOnly() const;
+	//! Throws, as the original does, when a transaction that committed after
+	//! `base_snapshot` conflicts with this one; otherwise this one can commit on
+	//! top of it
+	void CheckForConflicts(Context &context, int64_t base_snapshot);
 	void WriteCommit(Context &context);
 
 private:
@@ -344,6 +439,7 @@ public:
 	void ListSchemas(SchemaListInput &input) override;
 	VirtualSchemaEntry &CreateSchema(SchemaCreateInput &input) override;
 	void DropSchema(VirtualSchemaEntry &schema, SchemaDropInput &input) override;
+	void OnDetach(Context &context) override;
 
 	//! The query with {METADATA_CATALOG} replaced by the metadata catalog (and
 	//! schema)
@@ -362,6 +458,9 @@ public:
 	std::string metadata_schema;
 	std::string data_path;
 	bool read_only = false;
+	//! Whether the attach attached the metadata database, which a detach then
+	//! detaches
+	bool owns_metadata_catalog = false;
 	//! The snapshot a read-only attach is pinned to, as an AT clause would name
 	//! it
 	std::optional<std::string> pinned_version;
@@ -370,6 +469,8 @@ public:
 
 private:
 	void Initialize(Connection &conn, VirtualCatalog::AttachInput &input);
+	//! Migrates the metadata of an older DuckLake version to this one
+	void MigrateToCurrentVersion(Connection &conn, std::string version);
 };
 
 //===--------------------------------------------------------------------===//
@@ -390,19 +491,74 @@ TableFunction MakeScanFunction(Factory &factory);
 Value MakeReaderSchema(Factory &factory, const std::vector<DLColumn> &columns);
 //! Declares that an insert writes parquet files with the field ids of the
 //! columns to a directory
+struct DLWriteLayout;
 void PlanParquetWrite(ModifyPlanInput &input, Context &context, DuckLakeTransaction &transaction,
                       const std::string &directory, const std::vector<DLColumn> &columns, int64_t schema_id,
-                      int64_t table_id);
+                      int64_t table_id, const DLWriteLayout &layout);
 //! The value of a DuckLake option for a table, its schema or globally, in
 //! that order, as the transaction sees it
 std::optional<std::string> GetTableOption(DuckLakeTransaction &transaction, Context &context, const std::string &key,
-                                          int64_t schema_id, int64_t table_id);
+                                          int64_t schema_id, int64_t table_id,
+                                          const std::map<std::string, std::optional<std::string>> *pending = nullptr);
+//! The statistics of the columns of a write, by column id, from those the
+//! writer reports by quoted column path
+std::map<int64_t, std::map<std::string, std::string>>
+StatisticsByColumnId(const std::vector<DLColumn> &columns,
+                     const std::map<std::string, std::map<std::string, std::string>> &statistics);
+//! The name prefix, followed by the column id, a write gives a column whose
+//! name a partition key takes
+std::string RenamedColumnPrefix();
+//! The quoted paths of the leaf columns, e.g. "s"."a", by column id
+std::map<int64_t, std::string> LeafColumnPaths(const std::vector<DLColumn> &columns);
 //! Creates a directory and its parents
 void CreateDirectories(Context &context, const std::string &path);
 
 //! The field id of a column, as the FIELD_IDS option of a parquet write
 //! takes it
 Value MakeFieldId(Factory &factory, const DLColumn &column);
+
+//===--------------------------------------------------------------------===//
+// Partitioning, sorting and table options
+//===--------------------------------------------------------------------===//
+//! The partition keys of PARTITIONED BY, as SQL, against the columns of a table
+std::vector<DLPartitionField> ParsePartitionKeys(const std::vector<std::string> &keys,
+                                                 const std::vector<DLColumn> &columns);
+//! The sort keys of SORTED BY, as SQL (an ORDER BY list entry each)
+std::vector<DLSortField> ParseSortKeys(const std::vector<std::string> &keys, const std::vector<DLColumn> &columns);
+//! The sort expression with its references to a renamed column renamed, as the
+//! original rewrites them
+std::string RenameColumnReferences(const std::string &expression, const std::string &old_name,
+                                   const std::string &new_name);
+//! The names the partition keys have in the hive paths and partition values
+std::vector<std::string> PartitionKeyNames(const std::vector<DLPartitionField> &partition,
+                                           const std::vector<DLColumn> &columns);
+//! The ORDER BY list of the sort keys
+std::string SortOrderBy(const std::vector<DLSortField> &sort);
+//! Throws if a column cannot be dropped because the table is partitioned or
+//! sorted by it
+void CheckDropColumn(const DLTableState &table, const DLColumn &column);
+//! The table options of WITH (...) or SET (...), checked and as stored
+std::map<std::string, std::string> ParseTableOptions(Connection &conn,
+                                                     const std::vector<std::pair<std::string, Value>> &options);
+//! Checks the names of the table options of RESET (...)
+void CheckResetOptions(const std::vector<std::string> &options);
+//! The SQL of the value a partition key has for a row, over its column
+std::string PartitionKeyExpression(const DLPartitionField &field, const DLColumn &column);
+//! Whether a name is a DuckLake option, as set_option and table options take
+bool IsDuckLakeOption(const std::string &option);
+//! The layout the writes to a table use
+DLWriteLayout GetWriteLayout(const DLTableState &table);
+//! Registers murmur3_32, the hash of the bucket partition transform
+void RegisterMurmur3(Extension &extension, Factory &factory);
+//! The layout of a write: how the files are partitioned and sorted
+struct DLWriteLayout {
+	std::vector<DLPartitionField> partition;
+	int64_t partition_id = -1;
+	std::vector<DLSortField> sort;
+	//! The table options the transaction set or reset, which take the place of
+	//! the stored ones
+	const std::map<std::string, std::optional<std::string>> *pending_options = nullptr;
+};
 
 //===--------------------------------------------------------------------===//
 // Functions

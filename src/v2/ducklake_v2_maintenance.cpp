@@ -485,6 +485,10 @@ struct CompactionFile {
 	int64_t delete_count = 0;
 	//! Whether the file holds the snapshot and row ids of its rows
 	bool has_internal = false;
+	int64_t partition_id = -1;
+	//! The partition values of the file, as one text: files of different
+	//! partitions are not merged
+	std::string partition_key;
 };
 
 //! The live data files of a table, in row id order
@@ -498,7 +502,13 @@ std::vector<CompactionFile> LiveFiles(MetadataWriter &writer, int64_t table_id, 
 	                         "del.path IS NULL THEN NULL ELSE " +
 	                         FilePathSQL(writer.database.data_path, "del") +
 	                         " END, del.delete_count, d.partial_max IS NOT NULL OR d.row_id_start IS "
-	                         "NULL FROM "
+	                         "NULL, d.partition_id, (SELECT string_agg(CASE WHEN pv.partition_value "
+	                         "IS NULL THEN 'N' "
+	                         "ELSE 'V' || length(pv.partition_value) || ':' || pv.partition_value "
+	                         "END, ',' ORDER BY "
+	                         "pv.partition_key_index) FROM "
+	                         "{METADATA_CATALOG}.ducklake_file_partition_value pv WHERE "
+	                         "pv.data_file_id = d.data_file_id) FROM "
 	                         "{METADATA_CATALOG}.ducklake_data_file d JOIN "
 	                         "{METADATA_CATALOG}.ducklake_table t ON t.table_id = d.table_id "
 	                         "AND t.end_snapshot IS NULL JOIN {METADATA_CATALOG}.ducklake_schema s ON "
@@ -527,6 +537,10 @@ std::vector<CompactionFile> LiveFiles(MetadataWriter &writer, int64_t table_id, 
 			file.delete_count = GetInt(row[10], 0);
 		}
 		file.has_internal = GetText(row[11]) == "true";
+		file.partition_id = GetInt(row[12], -1);
+		if (!row[13].IsNull()) {
+			file.partition_key = GetText(row[13]);
+		}
 		result.push_back(std::move(file));
 	}
 	return result;
@@ -616,10 +630,23 @@ std::string StoredPath(const DLTableState &table, const std::string &path, bool 
 	return relative ? path.substr(table.path.size()) : path;
 }
 
+//! The path of a new file compacting `source`: a partitioned file stays in the
+//! directory of its partition
+std::string CompactedFilePath(const DLTableState &table, const CompactionFile &source) {
+	auto directory = table.path;
+	if (source.partition_id >= 0) {
+		auto slash = source.path.find_last_of("/\\");
+		if (slash != std::string::npos) {
+			directory = source.path.substr(0, slash + 1);
+		}
+	}
+	return directory + "ducklake-" + GenerateUUID() + ".parquet";
+}
+
 //! Registers a compacted file in place of the files it replaces
 void AddCompactedFile(MetadataWriter &writer, CompactionSnapshot &snapshot, const DLTableState &table,
                       const WrittenFile &written, int64_t begin_snapshot, std::optional<int64_t> partial_max,
-                      int64_t row_id_start, const std::vector<int64_t> &sources) {
+                      int64_t row_id_start, const std::vector<int64_t> &sources, int64_t partition_id = -1) {
 	auto file_id = snapshot.next_file_id++;
 	snapshot.created_files.push_back(file_id);
 	bool relative;
@@ -629,12 +656,23 @@ void AddCompactedFile(MetadataWriter &writer, CompactionSnapshot &snapshot, cons
 	               "(data_file_id, table_id, begin_snapshot, "
 	               "end_snapshot, file_order, path, path_is_relative, "
 	               "file_format, record_count, file_size_bytes, "
-	               "footer_size, row_id_start, partial_max) VALUES (" +
+	               "footer_size, row_id_start, partial_max, partition_id) VALUES (" +
 	               std::to_string(file_id) + ", " + table_id + ", " + std::to_string(begin_snapshot) +
 	               ", NULL, NULL, " + SQLString(stored) + ", " + (relative ? "true" : "false") + ", 'parquet', " +
 	               std::to_string(written.record_count) + ", " + std::to_string(written.file_size) + ", " +
 	               std::to_string(written.footer_size) + ", " + std::to_string(row_id_start) + ", " +
-	               (partial_max ? std::to_string(*partial_max) : "NULL") + ")");
+	               (partial_max ? std::to_string(*partial_max) : "NULL") + ", " +
+	               (partition_id >= 0 ? std::to_string(partition_id) : "NULL") + ")");
+	if (partition_id >= 0) {
+		// the files merged are of one partition, whose values the compacted file
+		// takes
+		writer.Execute("INSERT INTO {METADATA_CATALOG}.ducklake_file_partition_value SELECT " +
+		               std::to_string(file_id) +
+		               ", table_id, partition_key_index, partition_value FROM "
+		               "{METADATA_CATALOG}.ducklake_file_partition_value WHERE data_file_id "
+		               "= " +
+		               std::to_string(sources[0]));
+	}
 	writer.Execute("INSERT INTO {METADATA_CATALOG}.ducklake_file_column_stats SELECT " + std::to_string(file_id) +
 	               ", " + table_id +
 	               ", column_id, sum(column_size_bytes), sum(value_count), sum(null_count), "
@@ -668,7 +706,8 @@ std::vector<CompactionResult> MergeAdjacentFiles(Context &context, MetadataWrite
 			flush();
 			continue;
 		}
-		if (!group.empty() && group_size + file.file_size > target) {
+		if (!group.empty() && (group_size + file.file_size > target || file.partition_id != group[0].partition_id ||
+		                       file.partition_key != group[0].partition_key)) {
 			flush();
 		}
 		group.push_back(file);
@@ -706,18 +745,20 @@ std::vector<CompactionResult> MergeAdjacentFiles(Context &context, MetadataWrite
 		             SQLIdentifier(ROW_ID_COLUMN) + " FROM read_parquet([" + paths + "], schema = " + schema +
 		             ", filename = true, file_row_number = true) r JOIN (VALUES " + order +
 		             ") m(path, snapshot_id, row_id_start, file_order) ON "
-		             "r.filename = m.path ORDER BY m.file_order, "
-		             "r.file_row_number";
+		             "r.filename = m.path ORDER BY " +
+		             (table.sort.empty() ? std::string() : SortOrderBy(table.sort) + ", ") +
+		             "m.file_order, r.file_row_number";
 		int64_t row_id_start = merge[0].row_id_start;
 		for (auto &file : merge) {
 			row_id_start = std::min(row_id_start, file.row_id_start);
 		}
-		auto written = CopyToFile(writer, query, table.path + "ducklake-" + GenerateUUID() + ".parquet", field_ids);
+		auto written = CopyToFile(writer, query, CompactedFilePath(table, merge[0]), field_ids);
 		std::optional<int64_t> partial_max;
 		if (max_snapshot != begin_snapshot) {
 			partial_max = max_snapshot;
 		}
-		AddCompactedFile(writer, snapshot, table, written, begin_snapshot, partial_max, row_id_start, sources);
+		AddCompactedFile(writer, snapshot, table, written, begin_snapshot, partial_max, row_id_start, sources,
+		                 merge[0].partition_id);
 		// the compacted file covers every snapshot the files were read at
 		Rows scheduled;
 		int64_t old_size = 0;
@@ -728,7 +769,7 @@ std::vector<CompactionResult> MergeAdjacentFiles(Context &context, MetadataWrite
 			scheduled.push_back(std::move(row));
 			old_size += file.file_size;
 		}
-		for (auto name : {"ducklake_data_file", "ducklake_file_column_stats"}) {
+		for (auto name : {"ducklake_data_file", "ducklake_file_column_stats", "ducklake_file_partition_value"}) {
 			writer.Execute(std::string("DELETE FROM {METADATA_CATALOG}.") + name + " WHERE data_file_id IN (" +
 			               IdList(sources) + ")");
 		}
@@ -783,8 +824,9 @@ std::vector<CompactionResult> RewriteDataFiles(Context &context, MetadataWriter 
 			             ", file_row_number = true) r WHERE r.file_row_number NOT IN (SELECT "
 			             "pos FROM read_parquet(" +
 			             SQLString(file.delete_path) + ")) ORDER BY r.file_row_number";
-			auto written = CopyToFile(writer, query, table.path + "ducklake-" + GenerateUUID() + ".parquet", field_ids);
-			AddCompactedFile(writer, snapshot, table, written, snapshot.id, std::nullopt, file.row_id_start, {file.id});
+			auto written = CopyToFile(writer, query, CompactedFilePath(table, file), field_ids);
+			AddCompactedFile(writer, snapshot, table, written, snapshot.id, std::nullopt, file.row_id_start, {file.id},
+			                 file.partition_id);
 			result.files_created++;
 		}
 		// the snapshots before keep reading the file with its deletes

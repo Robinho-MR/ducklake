@@ -180,25 +180,33 @@ std::string BoolText(Connection &conn, const Value &value) {
 
 } // namespace
 
+namespace {
+const char *const OPTIONS[] = {"parquet_compression",
+                               "parquet_version",
+                               "parquet_compression_level",
+                               "data_inlining_row_limit",
+                               "parquet_row_group_size",
+                               "parquet_row_group_size_bytes",
+                               "target_file_size",
+                               "require_commit_message",
+                               "hive_file_pattern",
+                               "rewrite_delete_threshold",
+                               "delete_older_than",
+                               "expire_older_than",
+                               "auto_compact",
+                               "per_thread_output",
+                               "write_deletion_vectors",
+                               "sort_on_insert",
+                               "skip_stats_columns"};
+} // namespace
+
+bool IsDuckLakeOption(const std::string &option) {
+	return std::find_if(std::begin(OPTIONS), std::end(OPTIONS), [&](const char *name) { return option == name; }) !=
+	       std::end(OPTIONS);
+}
+
 std::string NormalizeOption(Connection &conn, const std::string &option, const Value &value) {
-	static const char *const OPTIONS[] = {"parquet_compression",
-	                                      "parquet_version",
-	                                      "parquet_compression_level",
-	                                      "data_inlining_row_limit",
-	                                      "parquet_row_group_size",
-	                                      "parquet_row_group_size_bytes",
-	                                      "target_file_size",
-	                                      "require_commit_message",
-	                                      "hive_file_pattern",
-	                                      "rewrite_delete_threshold",
-	                                      "delete_older_than",
-	                                      "expire_older_than",
-	                                      "auto_compact",
-	                                      "per_thread_output",
-	                                      "write_deletion_vectors",
-	                                      "sort_on_insert",
-	                                      "skip_stats_columns"};
-	if (std::find(std::begin(OPTIONS), std::end(OPTIONS), option) == std::end(OPTIONS)) {
+	if (!IsDuckLakeOption(option)) {
 		throw NotImplementedException("Unsupported option " + option);
 	}
 	if (value.IsNull()) {
@@ -405,6 +413,7 @@ void RegisterFunctions(Extension &extension, Factory &factory) {
 	RegisterBindReplace(extension, factory, "ducklake_settings", SettingsBindReplace, 1);
 	RegisterBindReplace(extension, factory, "ducklake_options", OptionsBindReplace, 1);
 	RegisterMaintenanceFunctions(extension, factory);
+	RegisterMurmur3(extension, factory);
 	RegisterBindReplace(extension, factory, "ducklake_set_option", SetOptionBindReplace, 3, {"table_name", "schema"},
 	                    {"VARCHAR", "VARCHAR", "ANY"});
 }
@@ -450,6 +459,9 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	                Value::Create(factory, false));
 	auto catalog = VirtualCatalog::Create<ducklake_v2::DuckLakeDatabase>(factory, ducklake_v2::DUCKLAKE_TYPE);
 	catalog.SetTimeTravel(true);
+	catalog.SetTableClauseSupported(TableClause::PARTITIONED_BY)
+	    .SetTableClauseSupported(TableClause::SORTED_BY)
+	    .SetTableClauseSupported(TableClause::WITH_OPTIONS);
 	extension.Register(catalog);
 	ducklake_v2::RegisterFunctions(extension, factory);
 }
