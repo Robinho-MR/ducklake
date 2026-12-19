@@ -1,0 +1,35 @@
+# name: test/sql/add_files/add_files_swapped_field_ids.test
+# description: An added file is read by its name map, even when the file has field ids of other columns of the table
+# group: [add_files]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{UUID}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS ducklake (DATA_PATH '{DATA_PATH}/add_files_swapped_field_ids', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE TABLE ducklake.test(a INTEGER, b VARCHAR, s STRUCT(i INTEGER, j INTEGER))
+
+# the field ids of the file are live in the table, but belong to other columns
+statement ok
+COPY (SELECT 1 AS a, 'x' AS b, {'i': 10, 'j': 20} AS s) TO '{DATA_PATH}/add_files_swapped_field_ids.parquet'
+(FIELD_IDS {a: 2, b: 1, s: {__duckdb_field_id: 3, i: 5, j: 4}})
+
+statement ok
+CALL ducklake_add_data_files('ducklake', 'test', '{DATA_PATH}/add_files_swapped_field_ids.parquet')
+
+query IIT
+SELECT a, b, s FROM ducklake.test
+----
+1	x	{'i': 10, 'j': 20}
+
+query I
+SELECT a FROM ducklake.test WHERE b = 'x'
+----
+1

@@ -91,6 +91,7 @@ void ScanExec(TableFunction::ExecInput &input) {
 		                                         : Value::CreateMap(factory, column_values));
 		if (file.field_ids.empty()) {
 			fields.emplace_back("field_ids", Value::CreateNull(factory, factory.ParseType("MAP(VARCHAR, INTEGER)")));
+			fields.emplace_back("replace_field_ids", Value::CreateNull(factory, factory.ParseType("BOOLEAN")));
 		} else {
 			std::vector<std::pair<Value, Value>> field_ids;
 			for (auto &entry : file.field_ids) {
@@ -98,6 +99,9 @@ void ScanExec(TableFunction::ExecInput &input) {
 				                       Value::Create(factory, static_cast<int32_t>(entry.second)));
 			}
 			fields.emplace_back("field_ids", Value::CreateMap(factory, field_ids));
+			// an added file is read by its name map alone, as in the original: its own field ids may be another
+			// table's
+			fields.emplace_back("replace_field_ids", Value::Create(factory, true));
 		}
 		files.SetValue(row, Value::CreateStruct(factory, fields));
 	}
@@ -189,7 +193,7 @@ TableFunction MakeScanFunction(Factory &factory) {
 	                                                     "VARCHAR, column_statistics ") +
 	                                         COLUMN_STATISTICS_TYPE +
 	                                         ", column_values MAP(VARCHAR, BIGINT), field_ids "
-	                                         "MAP(VARCHAR, INTEGER))"));
+	                                         "MAP(VARCHAR, INTEGER), replace_field_ids BOOLEAN)"));
 	function.SetInitGlobalCallback(ScanInitGlobal);
 	function.SetExecCallback(ScanExec);
 	return function;
