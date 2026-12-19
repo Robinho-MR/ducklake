@@ -1,78 +1,47 @@
-cmake_minimum_required(VERSION 3.5)
+cmake_minimum_required(VERSION 3.5...3.29)
 
-# Set extension name here
-set(TARGET_NAME ducklake)
+project(ducklake)
 
-set(EXTENSION_NAME ${TARGET_NAME}_extension)
-set(LOADABLE_EXTENSION_NAME ${TARGET_NAME}_loadable_extension)
-
-project(${TARGET_NAME})
+# DuckLake is written against DuckDB's stable C++ API only
+# (tools/cpp/duckdb_cpp.hpp): it includes nothing of the engine. It is built
+# twice from the same sources: ducklake_extension, a static archive linked into
+# the DuckDB binaries, and ducklake_loadable_extension
+# (ducklake.duckdb_extension), which routes every engine call through the
+# extension vtable. The sources of the engine-internal implementation in src/
+# are kept for reference while the port is in progress, and are not built.
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-include_directories(src/include)
+set_extension_version_sources(ducklake)
 
-# Roaring is installed via vcpkg and used for deletion vectors
-find_package(roaring CONFIG REQUIRED)
-if(TARGET roaring::roaring-headers)
-  get_target_property(ROARING_INCLUDE_DIRS roaring::roaring-headers
-                      INTERFACE_INCLUDE_DIRECTORIES)
+set(DUCKLAKE_INCLUDE_DIRS ${CMAKE_CURRENT_LIST_DIR}/src/v2/include
+                          ${DUCKDB_MODULE_BASE_DIR}/tools/cpp)
+
+set(DUCKLAKE_EXTENSION_FILES
+    src/v2/ducklake_v2_catalog.cpp src/v2/ducklake_v2_extension.cpp
+    src/v2/ducklake_v2_maintenance.cpp src/v2/ducklake_v2_scan.cpp
+    src/v2/ducklake_v2_util.cpp src/v2/ducklake_v2_layout.cpp)
+
+build_static_extension_capi_unstable(ducklake "" ${DUCKLAKE_EXTENSION_FILES})
+target_include_directories(ducklake_extension PRIVATE ${DUCKLAKE_INCLUDE_DIRS})
+target_link_libraries(ducklake_extension duckdb_cpp_api)
+
+if(EMSCRIPTEN OR WASM_LOADABLE_EXTENSIONS)
+  build_loadable_extension_capi_unstable(
+    ducklake "" ${DUCKLAKE_EXTENSION_FILES}
+    ${DUCKDB_MODULE_BASE_DIR}/tools/cpp/duckdb_cpp.cpp)
 else()
-  get_target_property(ROARING_INCLUDE_DIRS roaring::roaring
-                      INTERFACE_INCLUDE_DIRECTORIES)
+  build_loadable_extension_capi_unstable(ducklake "" ${DUCKLAKE_EXTENSION_FILES})
+  target_link_libraries(ducklake_loadable_extension duckdb_cpp_api_loadable)
 endif()
-if(NOT ROARING_INCLUDE_DIRS OR ROARING_INCLUDE_DIRS STREQUAL
-                               "ROARING_INCLUDE_DIRS-NOTFOUND")
-  set(ROARING_INCLUDE_DIRS "${roaring_DIR}/../../include")
-endif()
-include_directories(${ROARING_INCLUDE_DIRS})
-
-# Warn when returning unique_ptr<Derived> as unique_ptr<Base> without std::move
-# (Clang-specific; GCC does not need an explicit flag for this pattern)
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  add_compile_options(-Wreturn-std-move)
-endif()
-
-# Instruments only the DuckLake sources, DuckDB itself is built as usual
-option(DUCKLAKE_COVERAGE
-       "Enable clang source-based code coverage instrumentation of DuckLake."
-       FALSE)
-if(DUCKLAKE_COVERAGE)
-  if(NOT "${CMAKE_CXX_COMPILER_ID}" MATCHES "Clang$")
-    message(
-      FATAL_ERROR "DUCKLAKE_COVERAGE=1 requires a clang-compatible compiler")
-  endif()
-  # Racing threads lose non-atomic increments, making counts negative
-  add_compile_options(-fprofile-instr-generate -fcoverage-mapping
-                      -fprofile-update=atomic)
-endif()
-
-add_subdirectory(src)
-set(EXTENSION_SOURCES ${ALL_OBJECT_FILES})
-
-build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
-build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
-
-if(DUCKLAKE_COVERAGE)
-  # Every binary that links the instrumented objects needs the profile runtime
-  target_link_options(${EXTENSION_NAME} INTERFACE -fprofile-instr-generate)
-  target_link_options(${LOADABLE_EXTENSION_NAME} PRIVATE
-                      -fprofile-instr-generate)
-endif()
-
-if(TARGET roaring::roaring-headers)
-  target_link_libraries(${EXTENSION_NAME} roaring::roaring
-                        roaring::roaring-headers roaring::roaring-headers-cpp)
-  target_link_libraries(${TARGET_NAME}_loadable_extension roaring::roaring
-                        roaring::roaring-headers roaring::roaring-headers-cpp)
-else()
-  target_link_libraries(${EXTENSION_NAME} roaring::roaring)
-  target_link_libraries(${TARGET_NAME}_loadable_extension roaring::roaring)
-endif()
+target_compile_definitions(ducklake_loadable_extension
+                           PRIVATE DUCKDB_CPP_API_LOADABLE)
+target_include_directories(ducklake_loadable_extension
+                           PRIVATE ${DUCKLAKE_INCLUDE_DIRS})
 
 install(
-  TARGETS ${EXTENSION_NAME}
+  TARGETS ducklake_extension
   EXPORT "${DUCKDB_EXPORT_SET}"
   LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
   ARCHIVE DESTINATION "${INSTALL_LIB_DIR}")
