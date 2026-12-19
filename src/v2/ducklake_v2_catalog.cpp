@@ -174,6 +174,13 @@ static VirtualTableInfo MakeTableInfo(Factory &factory, DuckLakeDatabase &databa
 	auto filename = info.AddVirtualColumn("filename", factory.ParseType("VARCHAR"));
 	auto position = info.AddVirtualColumn("file_row_number", factory.ParseType("BIGINT"));
 	info.SetRowIdentity({filename, position});
+	// computed by the reader from the values the scan gives for each file, see BindScan; a column of the same name
+	// shadows them
+	for (auto name : {"rowid", "snapshot_id"}) {
+		if (!HasColumnNamed(state.columns, name)) {
+			info.AddVirtualColumn(name, factory.ParseType("BIGINT"));
+		}
+	}
 	return info;
 }
 
@@ -1260,24 +1267,66 @@ DLCatalogState &DuckLakeTransaction::GetCatalogAt(Context &context, int64_t at_s
 	return *entry;
 }
 
+std::map<int64_t, std::vector<std::pair<std::vector<std::string>, int64_t>>>
+DuckLakeTransaction::LoadNameMaps(Context &context, const std::set<int64_t> &mapping_ids) {
+	std::string ids;
+	for (auto id : mapping_ids) {
+		ids += (ids.empty() ? "" : ", ") + std::to_string(id);
+	}
+	std::map<int64_t, std::vector<std::pair<std::vector<std::string>, int64_t>>> result;
+	std::map<std::pair<int64_t, int64_t>, std::vector<std::string>> paths;
+	for (auto &row : Query(context, "SELECT mapping_id, column_id, source_name, target_field_id, parent_column FROM "
+	                                "{METADATA_CATALOG}.ducklake_name_mapping WHERE mapping_id IN (" +
+	                                    ids + ") ORDER BY mapping_id, column_id")) {
+		auto mapping_id = GetInt(row[0]);
+		std::vector<std::string> path;
+		if (!row[4].IsNull()) {
+			auto parent = paths.find(std::make_pair(mapping_id, GetInt(row[4])));
+			if (parent == paths.end()) {
+				throw InvalidInputException("Parent column " + std::to_string(GetInt(row[4])) +
+				                            " not found when converting name map");
+			}
+			path = parent->second;
+		}
+		path.push_back(GetText(row[2]));
+		paths[std::make_pair(mapping_id, GetInt(row[1]))] = path;
+		result[mapping_id].emplace_back(std::move(path), GetInt(row[3]));
+	}
+	return result;
+}
+
+//! A name map as text, whatever the order of its columns
+std::string NameMapKey(std::vector<std::pair<std::vector<std::string>, int64_t>> name_map) {
+	std::sort(name_map.begin(), name_map.end());
+	std::string result;
+	for (auto &entry : name_map) {
+		for (auto &component : entry.first) {
+			result += component + '\x1f';
+		}
+		result += std::to_string(entry.second) + '\x1e';
+	}
+	return result;
+}
+
 void DuckLakeTransaction::LoadFiles(Context &context, DLTableState &table) {
 	if (table.files_loaded) {
 		return;
 	}
 	auto filter = SnapshotFilter(table.snapshot);
-	auto rows = Query(context, "SELECT d.data_file_id, d.path, d.path_is_relative, "
-	                           "d.record_count, d.file_size_bytes, "
-	                           "d.footer_size, d.row_id_start, del.delete_file_id, del.path, "
-	                           "del.path_is_relative, "
-	                           "del.delete_count, d.partial_max, d.partition_id FROM (SELECT * FROM "
-	                           "{METADATA_CATALOG}.ducklake_data_file WHERE table_id = " +
-	                               std::to_string(table.id) + " AND" + filter +
-	                               ") d LEFT JOIN (SELECT * FROM "
-	                               "{METADATA_CATALOG}.ducklake_delete_file WHERE table_id = " +
-	                               std::to_string(table.id) + " AND" + filter +
-	                               ") del ON d.data_file_id = del.data_file_id ORDER BY "
-	                               "d.file_order ASC NULLS LAST, "
-	                               "d.data_file_id ASC");
+	auto rows = Query(
+	    context, "SELECT d.data_file_id, d.path, d.path_is_relative, "
+	             "d.record_count, d.file_size_bytes, "
+	             "d.footer_size, d.row_id_start, del.delete_file_id, del.path, "
+	             "del.path_is_relative, "
+	             "del.delete_count, d.partial_max, d.partition_id, d.begin_snapshot, d.mapping_id FROM (SELECT * FROM "
+	             "{METADATA_CATALOG}.ducklake_data_file WHERE table_id = " +
+	                 std::to_string(table.id) + " AND" + filter +
+	                 ") d LEFT JOIN (SELECT * FROM "
+	                 "{METADATA_CATALOG}.ducklake_delete_file WHERE table_id = " +
+	                 std::to_string(table.id) + " AND" + filter +
+	                 ") del ON d.data_file_id = del.data_file_id ORDER BY "
+	                 "d.file_order ASC NULLS LAST, "
+	                 "d.data_file_id ASC");
 	for (auto &row : rows) {
 		DLFile file;
 		file.id = GetInt(row[0]);
@@ -1286,6 +1335,9 @@ void DuckLakeTransaction::LoadFiles(Context &context, DLTableState &table) {
 		file.file_size = GetInt(row[4], 0);
 		file.footer_size = GetInt(row[5], 0);
 		file.row_id_start = GetInt(row[6], 0);
+		file.has_row_id_start = !row[6].IsNull();
+		file.begin_snapshot = GetInt(row[13], -1);
+		file.mapping_id = GetInt(row[14], -1);
 		if (!row[7].IsNull()) {
 			file.delete_file_id = GetInt(row[7]);
 			file.delete_path = ResolvePath(table.path, GetText(row[8]), row[9].IsNull() || GetText(row[9]) == "true");
@@ -1322,6 +1374,20 @@ void DuckLakeTransaction::LoadFiles(Context &context, DLTableState &table) {
 			}
 			if (!row[5].IsNull()) {
 				stats["contains_nan"] = GetText(row[5]);
+			}
+		}
+		std::set<int64_t> mapping_ids;
+		for (auto &file : table.files) {
+			if (file.mapping_id >= 0) {
+				mapping_ids.insert(file.mapping_id);
+			}
+		}
+		if (!mapping_ids.empty()) {
+			auto mappings = LoadNameMaps(context, mapping_ids);
+			for (auto &file : table.files) {
+				if (file.mapping_id >= 0) {
+					file.name_map = mappings[file.mapping_id];
+				}
 			}
 		}
 	}
@@ -1812,6 +1878,7 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 	auto snapshot_id = snapshot.id + 1;
 	auto next_catalog_id = snapshot.next_catalog_id;
 	auto next_file_id = snapshot.next_file_id;
+	int64_t next_mapping_id = -1;
 	bool schema_changed = false;
 	std::vector<std::string> changes;
 	auto snap = std::to_string(snapshot_id);
@@ -2005,6 +2072,54 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 			                                   "WHERE table_id = " +
 			                                       table_id);
 			int64_t next_row_id = row_id_start.empty() ? 0 : GetInt(row_id_start[0][0], 0);
+			// the name maps of added files: one the table has already is reused
+			std::map<std::string, int64_t> name_maps;
+			for (auto &file : table->new_files) {
+				if (file.name_map.empty()) {
+					continue;
+				}
+				if (name_maps.empty()) {
+					std::set<int64_t> ids;
+					for (auto &row : Query(context, "SELECT mapping_id FROM {METADATA_CATALOG}.ducklake_column_mapping "
+					                                "WHERE table_id = " +
+					                                    table_id)) {
+						ids.insert(GetInt(row[0]));
+					}
+					if (!ids.empty()) {
+						for (auto &entry : LoadNameMaps(context, ids)) {
+							name_maps.emplace(NameMapKey(entry.second), entry.first);
+						}
+					}
+					name_maps.emplace(std::string(), -1);
+				}
+				auto key = NameMapKey(file.name_map);
+				auto existing = name_maps.find(key);
+				if (existing != name_maps.end()) {
+					file.mapping_id = existing->second;
+					continue;
+				}
+				if (next_mapping_id < 0) {
+					auto max_id =
+					    Query(context, "SELECT max(mapping_id) FROM {METADATA_CATALOG}.ducklake_column_mapping");
+					next_mapping_id = max_id.empty() || max_id[0][0].IsNull() ? 0 : GetInt(max_id[0][0]) + 1;
+				}
+				file.mapping_id = next_mapping_id++;
+				name_maps.emplace(key, file.mapping_id);
+				auto mapping = std::to_string(file.mapping_id);
+				sql += "INSERT INTO {METADATA_CATALOG}.ducklake_column_mapping VALUES (" + mapping + ", " + table_id +
+				       ", 'map_by_name');\n";
+				std::map<std::vector<std::string>, idx_t> column_ids;
+				for (idx_t i = 0; i < file.name_map.size(); i++) {
+					auto &path = file.name_map[i].first;
+					column_ids[path] = i;
+					auto parent_path = path;
+					parent_path.pop_back();
+					auto parent = parent_path.empty() ? std::string("NULL") : std::to_string(column_ids[parent_path]);
+					sql += "INSERT INTO {METADATA_CATALOG}.ducklake_name_mapping VALUES (" + mapping + ", " +
+					       std::to_string(i) + ", " + SQLString(path.back()) + ", " +
+					       std::to_string(file.name_map[i].second) + ", " + parent + ", false);\n";
+				}
+			}
 			for (auto &file : table->new_files) {
 				file.id = next_file_id++;
 				file.row_id_start = next_row_id;
@@ -2024,12 +2139,13 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 				       "(data_file_id, table_id, begin_snapshot, "
 				       "end_snapshot, file_order, path, path_is_relative, file_format, "
 				       "record_count, "
-				       "file_size_bytes, footer_size, row_id_start, partition_id) "
+				       "file_size_bytes, footer_size, row_id_start, partition_id, mapping_id) "
 				       "VALUES (" +
 				       std::to_string(file.id) + ", " + table_id + ", " + snap + ", NULL, NULL, " + SQLString(stored) +
 				       ", " + (relative ? "true" : "false") + ", 'parquet', " + std::to_string(file.record_count) +
 				       ", " + std::to_string(file.file_size) + ", " + std::to_string(file.footer_size) + ", " +
-				       std::to_string(file.row_id_start) + ", " + partition_id + ");\n";
+				       std::to_string(file.row_id_start) + ", " + partition_id + ", " +
+				       (file.mapping_id < 0 ? std::string("NULL") : std::to_string(file.mapping_id)) + ");\n";
 				if (file_partition >= 0) {
 					for (idx_t i = 0; i < file.partition_values.size(); i++) {
 						sql += "INSERT INTO "

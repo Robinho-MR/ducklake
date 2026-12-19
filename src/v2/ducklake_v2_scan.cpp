@@ -1,6 +1,8 @@
 #include "ducklake_v2.hpp"
 
 #include <set>
+#include <cmath>
+#include <cstdio>
 
 #include <algorithm>
 
@@ -18,12 +20,20 @@ struct ScanFile {
 	std::optional<std::string> filter_query;
 	//! By quoted column path, then by statistic name
 	std::map<std::string, std::map<std::string, std::string>> column_statistics;
+	//! The row id of the first row of the file, and the snapshot that added it, unless unknown
+	std::optional<int64_t> row_id_start;
+	std::optional<int64_t> snapshot_id;
+	//! For a file added without the field ids of the table: the field id of each of its columns, by quoted path
+	std::map<std::string, int64_t> field_ids;
 };
 
 constexpr const char *COLUMN_STATISTICS_TYPE = "MAP(VARCHAR, MAP(VARCHAR, VARCHAR))";
 
 struct ScanData {
 	std::vector<ScanFile> files;
+	//! Whether the table has the rowid and snapshot_id virtual columns, which a column of the name shadows
+	bool row_id = true;
+	bool snapshot_id = true;
 };
 
 struct ScanState {
@@ -65,6 +75,29 @@ void ScanExec(TableFunction::ExecInput &input) {
 				columns.emplace_back(Value::Create(factory, varchar_t(column.first)), Value::CreateMap(factory, stats));
 			}
 			fields.emplace_back("column_statistics", Value::CreateMap(factory, columns));
+		}
+		auto bigint = [&](const std::optional<int64_t> &value) {
+			return value ? Value::Create(factory, *value) : Value::CreateNull(factory, factory.ParseType("BIGINT"));
+		};
+		std::vector<std::pair<Value, Value>> column_values;
+		if (data.row_id) {
+			column_values.emplace_back(Value::Create(factory, varchar_t("rowid")), bigint(file.row_id_start));
+		}
+		if (data.snapshot_id) {
+			column_values.emplace_back(Value::Create(factory, varchar_t("snapshot_id")), bigint(file.snapshot_id));
+		}
+		fields.emplace_back("column_values", column_values.empty()
+		                                         ? Value::CreateNull(factory, factory.ParseType("MAP(VARCHAR, BIGINT)"))
+		                                         : Value::CreateMap(factory, column_values));
+		if (file.field_ids.empty()) {
+			fields.emplace_back("field_ids", Value::CreateNull(factory, factory.ParseType("MAP(VARCHAR, INTEGER)")));
+		} else {
+			std::vector<std::pair<Value, Value>> field_ids;
+			for (auto &entry : file.field_ids) {
+				field_ids.emplace_back(Value::Create(factory, varchar_t(entry.first)),
+				                       Value::Create(factory, static_cast<int32_t>(entry.second)));
+			}
+			fields.emplace_back("field_ids", Value::CreateMap(factory, field_ids));
 		}
 		files.SetValue(row, Value::CreateStruct(factory, fields));
 	}
@@ -154,7 +187,9 @@ TableFunction MakeScanFunction(Factory &factory) {
 	function.SetFileReader("read_parquet",
 	                       factory.ParseType(std::string("STRUCT(filename VARCHAR, row_count UBIGINT, filter_query "
 	                                                     "VARCHAR, column_statistics ") +
-	                                         COLUMN_STATISTICS_TYPE + ")"));
+	                                         COLUMN_STATISTICS_TYPE +
+	                                         ", column_values MAP(VARCHAR, BIGINT), field_ids "
+	                                         "MAP(VARCHAR, INTEGER))"));
 	function.SetInitGlobalCallback(ScanInitGlobal);
 	function.SetExecCallback(ScanExec);
 	return function;
@@ -172,6 +207,7 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 	bool exact = true;
 	auto paths = LeafColumnPaths(state->columns);
 	std::set<int64_t> boolean_columns;
+	std::set<int64_t> double_columns;
 	std::vector<const DLColumn *> stack;
 	for (auto &column : state->columns) {
 		stack.push_back(&column);
@@ -182,13 +218,37 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 		if (column->type == "boolean") {
 			boolean_columns.insert(column->id);
 		}
+		if (column->type == "float64") {
+			double_columns.insert(column->id);
+		}
 		for (auto &child : column->children) {
 			stack.push_back(&child);
 		}
 	}
+	int64_t local_row_id = TRANSACTION_LOCAL_ROW_ID_START;
+	data.row_id = !HasColumnNamed(state->columns, "rowid");
+	data.snapshot_id = !HasColumnNamed(state->columns, "snapshot_id");
+	auto row_id = data.row_id;
+	auto snapshot_id = data.snapshot_id;
 	for (auto &file : transaction.GetFiles(context, *state)) {
 		ScanFile scan_file;
 		scan_file.path = file.path;
+		if (file.id < 0) {
+			scan_file.row_id_start = local_row_id;
+			local_row_id += file.record_count;
+		} else {
+			if (file.has_row_id_start) {
+				scan_file.row_id_start = file.row_id_start;
+			}
+			scan_file.snapshot_id = file.begin_snapshot;
+		}
+		for (auto &entry : file.name_map) {
+			std::string path;
+			for (auto &component : entry.first) {
+				path += (path.empty() ? "" : ".") + SQLIdentifier(component);
+			}
+			scan_file.field_ids[path] = entry.second;
+		}
 		// the bounds of the file let the reader skip it, as the original prunes
 		// files
 		for (auto &column : file.column_statistics) {
@@ -201,8 +261,23 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 				if (stat.first == "min" || stat.first == "max" || stat.first == "null_count") {
 					auto value = stat.second;
 					// the writer reports the bounds of a boolean as 0 and 1
-					if (boolean_columns.count(column.first) && (value == "0" || value == "1")) {
+					if (stat.first != "null_count" && boolean_columns.count(column.first) &&
+					    (value == "0" || value == "1")) {
 						value = value == "1" ? "true" : "false";
+					}
+					if (stat.first != "null_count" && double_columns.count(column.first)) {
+						// a file written while the column was a FLOAT has bounds that do not read back exactly as
+						// DOUBLE: widen them by the precision of a FLOAT
+						try {
+							auto bound = std::stod(value);
+							if (std::isfinite(bound)) {
+								bound += (stat.first == "min" ? -1 : 1) * std::max(std::fabs(bound) * 1e-6, 1e-30);
+								char text[64];
+								snprintf(text, sizeof(text), "%.17g", bound);
+								value = text;
+							}
+						} catch (std::exception &) {
+						}
 					}
 					stats[stat.first] = value;
 				}
@@ -235,7 +310,27 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 	}
 	input.SetBindData<ScanData>(std::move(data));
 	input.SetCardinality(cardinality, exact);
-	input.SetReaderOption("schema", MakeReaderSchema(context.GetFactory(), state->columns));
+	auto &factory = context.GetFactory();
+	input.SetReaderOption("schema", MakeReaderSchema(factory, state->columns));
+	// the row id of a row is that of the first row of its file plus its position, and its snapshot that of the
+	// file, unless the file stores them, as a compacted one does
+	auto computed = [&](bool add_file_row_number, int64_t field_id) {
+		std::vector<std::pair<std::string, Value>> fields;
+		fields.emplace_back("add_file_row_number", Value::Create(factory, add_file_row_number));
+		fields.emplace_back("file_field_id", Value::Create(factory, static_cast<int32_t>(field_id)));
+		return Value::CreateStruct(factory, fields);
+	};
+	std::vector<std::pair<Value, Value>> computed_columns;
+	if (row_id) {
+		computed_columns.emplace_back(Value::Create(factory, varchar_t("rowid")), computed(true, ROW_ID_FIELD_ID));
+	}
+	if (snapshot_id) {
+		computed_columns.emplace_back(Value::Create(factory, varchar_t("snapshot_id")),
+		                              computed(false, SNAPSHOT_ID_FIELD_ID));
+	}
+	if (!computed_columns.empty()) {
+		input.SetReaderOption("computed_virtual_columns", Value::CreateMap(factory, computed_columns));
+	}
 }
 
 //===--------------------------------------------------------------------===//
@@ -593,9 +688,11 @@ public:
 			field_ids.emplace_back(column.name, MakeFieldId(factory, column));
 		}
 		field_ids.emplace_back(ROW_ID_COLUMN, Value::Create(factory, static_cast<int32_t>(ROW_ID_FIELD_ID)));
-		std::map<std::string, int64_t> row_id_starts;
+		// a row the transaction inserted gets its row id at commit, as the original does
+		std::map<std::string, std::string> row_id_starts;
 		for (auto &file : transaction.GetFiles(context, *state)) {
-			row_id_starts[file.path] = file.row_id_start;
+			row_id_starts[file.path] =
+			    file.id < 0 || !file.has_row_id_start ? std::string("NULL::BIGINT") : std::to_string(file.row_id_start);
 		}
 		auto field_id_option = Value::CreateStruct(factory, field_ids).ToSQLString();
 		std::string columns;
@@ -623,9 +720,8 @@ public:
 				values += (i == 0 ? "" : ", ") + entry.second.second[i];
 			}
 			auto path = state->path + "ducklake-" + GenerateUUID() + ".parquet";
-			auto row_ids = ", COALESCE(r." + SQLIdentifier(ROW_ID_COLUMN) + ", " +
-			               std::to_string(row_id_starts[entry.first]) + " + r.file_row_number) AS " +
-			               SQLIdentifier(ROW_ID_COLUMN);
+			auto row_ids = ", COALESCE(r." + SQLIdentifier(ROW_ID_COLUMN) + ", " + row_id_starts[entry.first] +
+			               " + r.file_row_number) AS " + SQLIdentifier(ROW_ID_COLUMN);
 			auto result = transaction.Query(
 			    context, "COPY (SELECT " + columns + row_ids + " FROM read_parquet(" + SQLString(entry.first) +
 			                 ", schema = " + schema + ", file_row_number = true) r JOIN (VALUES " + values + ") u(" +

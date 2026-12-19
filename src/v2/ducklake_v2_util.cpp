@@ -30,6 +30,15 @@ std::string SQLIdentifier(const std::string &text) {
 	return result + "\"";
 }
 
+bool HasColumnNamed(const std::vector<DLColumn> &columns, const std::string &name) {
+	for (auto &column : columns) {
+		if (Lower(column.name) == Lower(name)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 std::string Lower(std::string text) {
 	std::transform(text.begin(), text.end(), text.begin(),
 	               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <set>
 
 namespace ducklake_v2 {
 
@@ -1105,6 +1106,20 @@ std::string DeletionsSQL(Context &context, DuckLakeDatabase &database, const Cha
 	for (auto &column : feed.table->columns) {
 		nulls += ", NULL::" + column.DuckDBType() + " AS " + SQLIdentifier(column.name);
 	}
+	// a delete of every row left of a file ends the file instead, as the original does: its rows not deleted before
+	// are deleted at its end
+	auto ended = transaction.Query(
+	    context, "SELECT " + FilePathSQL(database.data_path, "d") + ", d.begin_snapshot, d.row_id_start, NULL, " +
+	                 "d.end_snapshot, (SELECT " + FilePathSQL(database.data_path, "p") +
+	                 " FROM {METADATA_CATALOG}.ducklake_delete_file p WHERE p.data_file_id = d.data_file_id AND "
+	                 "p.end_snapshot = d.end_snapshot LIMIT 1) FROM {METADATA_CATALOG}.ducklake_data_file d JOIN " +
+	                 LATEST_TABLES + " t ON t.table_id = d.table_id JOIN " + LATEST_SCHEMAS +
+	                 " s ON s.schema_id = t.schema_id WHERE d.table_id = " + std::to_string(feed.table->id) +
+	                 " AND d.end_snapshot BETWEEN " + std::to_string(feed.start) + " AND " + std::to_string(feed.end) +
+	                 " AND NOT EXISTS (SELECT 1 FROM {METADATA_CATALOG}.ducklake_snapshot_changes c WHERE "
+	                 "c.snapshot_id = d.end_snapshot AND (c.changes_made LIKE '%compacted_table:%' OR c.changes_made "
+	                 "LIKE '%merge_adjacent:%' OR c.changes_made LIKE '%dropped_table:%')) ORDER BY d.data_file_id");
+	rows.insert(rows.end(), std::make_move_iterator(ended.begin()), std::make_move_iterator(ended.end()));
 	if (rows.empty()) {
 		return "SELECT NULL::BIGINT AS snapshot_id, NULL::BIGINT AS rowid" + nulls + " WHERE false";
 	}
@@ -1112,12 +1127,18 @@ std::string DeletionsSQL(Context &context, DuckLakeDatabase &database, const Cha
 	auto &factory = context.GetFactory();
 	for (auto &row : rows) {
 		auto data_path = GetText(row[0]);
-		std::string positions = "SELECT pos FROM read_parquet(" + SQLString(GetText(row[3])) + ")";
-		if (!row[5].IsNull()) {
-			positions += " EXCEPT SELECT pos FROM read_parquet(" + SQLString(GetText(row[5])) + ")";
+		std::string row_filter;
+		if (!row[3].IsNull()) {
+			std::string positions = "SELECT pos FROM read_parquet(" + SQLString(GetText(row[3])) + ")";
+			if (!row[5].IsNull()) {
+				positions += " EXCEPT SELECT pos FROM read_parquet(" + SQLString(GetText(row[5])) + ")";
+			}
+			row_filter = " WHERE r.file_row_number IN (" + positions + ")";
+		} else if (!row[5].IsNull()) {
+			row_filter =
+			    " WHERE r.file_row_number NOT IN (SELECT pos FROM read_parquet(" + SQLString(GetText(row[5])) + "))";
 		}
-		auto source =
-		    FileRowsSQL(factory, *feed.table, SQLString(data_path), " WHERE r.file_row_number IN (" + positions + ")");
+		auto source = FileRowsSQL(factory, *feed.table, SQLString(data_path), row_filter);
 		auto files = "(VALUES (" + SQLString(data_path) + ", " + std::to_string(GetInt(row[1])) + ", " +
 		             std::to_string(GetInt(row[2], 0)) + "))";
 		result += std::string(result.empty() ? "" : " UNION ALL ") + "SELECT " + std::to_string(GetInt(row[4])) +
@@ -1164,6 +1185,472 @@ void TableChangesBindReplace(TableFunction::BindReplaceInput &input) {
 	                       "d.rowid = i.rowid");
 }
 
+//===--------------------------------------------------------------------===//
+// ducklake_add_data_files
+//===--------------------------------------------------------------------===//
+//! An element of the schema of a Parquet file, as parquet_schema() lists it
+struct ParquetElement {
+	std::string name;
+	std::optional<int64_t> field_id;
+	std::string repetition;
+	std::string converted_type;
+	std::string logical_type;
+	//! The type the reader reads the element as
+	std::string duckdb_type;
+	//! The column chunk of a leaf, counting the leaves in order
+	int64_t leaf = -1;
+	std::vector<ParquetElement> children;
+};
+
+ParquetElement ReadParquetElement(const Rows &rows, idx_t &pos, int64_t &next_leaf) {
+	auto &row = rows[pos++];
+	ParquetElement result;
+	result.name = GetText(row[0]);
+	if (!row[1].IsNull()) {
+		result.field_id = GetInt(row[1]);
+	}
+	result.repetition = row[2].IsNull() ? std::string() : GetText(row[2]);
+	result.converted_type = row[3].IsNull() ? std::string() : GetText(row[3]);
+	result.logical_type = row[4].IsNull() ? std::string() : GetText(row[4]);
+	result.duckdb_type = row[5].IsNull() ? std::string() : GetText(row[5]);
+	auto child_count = row[6].IsNull() ? 0 : GetInt(row[6]);
+	if (child_count == 0) {
+		result.leaf = next_leaf++;
+	}
+	for (int64_t i = 0; i < child_count; i++) {
+		if (pos >= rows.size()) {
+			throw InvalidInputException("child_counts provided by parquet_schema are unaligned");
+		}
+		result.children.push_back(ReadParquetElement(rows, pos, next_leaf));
+	}
+	return result;
+}
+
+bool StartsWith(const std::string &text, const std::string &prefix) {
+	return text.rfind(prefix, 0) == 0;
+}
+
+//! The element as the reader sees it: a LIST is a column with its element as the only child, a MAP one with its key
+//! and value
+ParquetElement ReaderElement(ParquetElement element) {
+	auto is_list = element.converted_type == "LIST" || StartsWith(element.logical_type, "ListType");
+	auto is_map = element.converted_type == "MAP" || element.converted_type == "MAP_KEY_VALUE" ||
+	              StartsWith(element.logical_type, "MapType");
+	if (is_list && element.children.size() == 1) {
+		auto repeated = element.children[0];
+		ParquetElement item;
+		if (repeated.children.size() == 1 && repeated.name != "array" && repeated.name != element.name + "_tuple") {
+			item = repeated.children[0];
+		} else {
+			item = repeated;
+			item.repetition.clear();
+		}
+		element.children = {ReaderElement(std::move(item))};
+		return element;
+	}
+	if (is_map && element.children.size() == 1 && element.children[0].children.size() == 2) {
+		auto key_value = element.children[0];
+		element.children = {ReaderElement(key_value.children[0]), ReaderElement(key_value.children[1])};
+		return element;
+	}
+	if (element.repetition == "REPEATED" && !element.children.empty() && element.converted_type.empty() &&
+	    element.children.size() == 1) {
+		// a repeated group of one column reads as that column
+		auto child = element.children[0];
+		child.name = element.name;
+		return ReaderElement(std::move(child));
+	}
+	for (auto &child : element.children) {
+		child = ReaderElement(std::move(child));
+	}
+	return element;
+}
+
+std::string JoinTypes(const std::vector<std::string> &types) {
+	std::string result;
+	for (idx_t i = 0; i < types.size(); i++) {
+		result += (i == 0 ? "" : ", ") + types[i];
+	}
+	return types.size() > 1 ? "one of " + result : result;
+}
+
+std::string Upper(std::string text) {
+	std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return std::toupper(c); });
+	return text;
+}
+
+//! Why a file column of a type cannot be read as a table column of a DuckLake type, or nothing when it can
+std::optional<std::string> TypeMismatch(const ParquetElement &element, const DLColumn &column) {
+	auto &source = element.duckdb_type;
+	auto &type = column.type;
+	auto expect = [&](const std::vector<std::string> &accepted) -> std::optional<std::string> {
+		for (auto &candidate : accepted) {
+			if (Upper(source) == candidate) {
+				return std::nullopt;
+			}
+		}
+		return "Expected " + JoinTypes(accepted) + ", found type " + source;
+	};
+	if (source == "VARIANT" && type != "variant") {
+		return "Expected type \"" + column.DuckDBType() +
+		       "\" but found a nested VARIANT column, which DuckLake does "
+		       "not add";
+	}
+	if (type == "json") {
+		if (source != "JSON") {
+			return "Expected type \"JSON\" but found type \"" + source + "\"";
+		}
+		return std::nullopt;
+	}
+	if (type == "geometry") {
+		if (StartsWith(element.logical_type, "Geography")) {
+			return std::string("Expected type \"GEOMETRY\" but found a GEOGRAPHY column, which DuckLake does not "
+			                   "support yet");
+		}
+		if (!StartsWith(source, "GEOMETRY") || !StartsWith(element.logical_type, "Geometry")) {
+			return "Expected type \"GEOMETRY\" but found type \"" + (StartsWith(source, "GEOMETRY") ? "BLOB" : source) +
+			       "\". Is this a GeoParquet v1.*.* file? DuckLake only supports GEOMETRY types stored in native "
+			       "Parquet(V3) format, not GeoParquet(v1.*.*)";
+		}
+		return std::nullopt;
+	}
+	static const std::vector<std::string> SIGNED {"TINYINT", "UTINYINT", "SMALLINT", "USMALLINT",
+	                                              "INTEGER", "UINTEGER", "BIGINT"};
+	static const std::vector<std::string> UNSIGNED {"UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT"};
+	auto widening = [&](const std::vector<std::string> &order, idx_t index, idx_t step) {
+		std::vector<std::string> accepted;
+		for (idx_t i = index + 1; i-- > 0;) {
+			if ((index - i) % step == 0 || step == 1) {
+				accepted.push_back(order[i]);
+			}
+		}
+		return accepted;
+	};
+	if (type == "int8" || type == "int16" || type == "int32" || type == "int64") {
+		idx_t index = type == "int8" ? 0 : type == "int16" ? 2 : type == "int32" ? 4 : 6;
+		std::vector<std::string> accepted;
+		for (idx_t i = index + 1; i-- > 0;) {
+			accepted.push_back(SIGNED[i]);
+		}
+		return expect(accepted);
+	}
+	if (type == "uint8" || type == "uint16" || type == "uint32" || type == "uint64") {
+		idx_t index = type == "uint8" ? 0 : type == "uint16" ? 1 : type == "uint32" ? 2 : 3;
+		return expect(widening(UNSIGNED, index, 1));
+	}
+	if (type == "float32") {
+		return expect({"FLOAT"});
+	}
+	if (type == "float64") {
+		return expect({"DOUBLE", "FLOAT"});
+	}
+	if (type == "timestamp" || type == "timestamp_ns") {
+		return expect({"TIMESTAMP_NS", "TIMESTAMP", "TIMESTAMP_MS", "TIMESTAMP_S"});
+	}
+	if (type == "timestamp_ms" || type == "timestamp_s") {
+		return expect({"TIMESTAMP", "TIMESTAMP_MS", "TIMESTAMP_S"});
+	}
+	if (type == "timestamptz") {
+		return expect({"TIMESTAMP WITH TIME ZONE", "TIMESTAMP_NS WITH TIME ZONE"});
+	}
+	if (StartsWith(type, "decimal")) {
+		if (!StartsWith(source, "DECIMAL(")) {
+			return "Expected type \"DECIMAL\" but found type \"" + source + "\"";
+		}
+		int source_width = 0, source_scale = 0, width = 0, scale = 0;
+		sscanf(source.c_str(), "DECIMAL(%d,%d)", &source_width, &source_scale);
+		sscanf(type.c_str(), "decimal(%d,%d)", &width, &scale);
+		if (source_scale > scale || source_width > width) {
+			return "Incompatible decimal precision/scale - found precision " + std::to_string(source_width) +
+			       ", scale " + std::to_string(source_scale) + " - but table is defined with precision " +
+			       std::to_string(width) + ", scale " + std::to_string(scale);
+		}
+		return std::nullopt;
+	}
+	if (type == "struct" || type == "list" || type == "map") {
+		auto matches = type == "struct" ? StartsWith(source, "STRUCT(")
+		               : type == "map"  ? StartsWith(source, "MAP(")
+		                                : source.size() > 2 && source.substr(source.size() - 2) == "[]";
+		if (!matches) {
+			return "Expected type \"" + column.DuckDBType() + "\" but found type \"" + source + "\"";
+		}
+		return std::nullopt;
+	}
+	auto expected = column.DuckDBType();
+	if (Upper(source) == Upper(expected)) {
+		return std::nullopt;
+	}
+	return "Expected " + expected + ", found type " + source;
+}
+
+//! A table column that a column of an added file is read as
+struct AddedColumn {
+	std::vector<std::string> path;
+	const DLColumn *column;
+	const ParquetElement *element;
+};
+
+class AddFilesMapper {
+public:
+	AddFilesMapper(const DLTableState &table, const std::string &path, bool allow_missing, bool ignore_extra)
+	    : table(table), path(path), allow_missing(allow_missing), ignore_extra(ignore_extra) {
+		CollectIds(table.columns);
+	}
+
+	void MapColumns(const std::vector<ParquetElement> &elements, const std::vector<DLColumn> &columns,
+	                const std::vector<std::string> &parent) {
+		std::set<const DLColumn *> found;
+		for (auto &element : elements) {
+			if (parent.empty() && StartsWith(element.name, "_ducklake_internal_")) {
+				continue;
+			}
+			auto column = std::find_if(columns.begin(), columns.end(),
+			                           [&](const DLColumn &c) { return Lower(c.name) == Lower(element.name); });
+			if (column == columns.end()) {
+				if (ignore_extra) {
+					continue;
+				}
+				throw InvalidInputException("Column \"" + Prefix(parent) + element.name + "\" exists in file \"" +
+				                            path + "\" but was not found in table \"" + table.name +
+				                            "\"\n* Set ignore_extra_columns => true to add the file anyway");
+			}
+			found.insert(&*column);
+			MapColumn(element, *column, parent);
+		}
+		for (auto &column : columns) {
+			if (found.count(&column)) {
+				continue;
+			}
+			if (!allow_missing) {
+				throw InvalidInputException("Column \"" + Prefix(parent) + column.name + "\" exists in table \"" +
+				                            table.name + "\" but was not found in file \"" + path +
+				                            "\"\n* Set allow_missing => true to allow missing fields and columns");
+			}
+		}
+	}
+
+	std::vector<AddedColumn> mapped;
+
+private:
+	void MapColumn(const ParquetElement &element, const DLColumn &column, const std::vector<std::string> &parent) {
+		auto column_path = parent;
+		column_path.push_back(element.name);
+		if (element.field_id && !live_ids.count(*element.field_id)) {
+			std::string full_name;
+			for (auto &component : column_path) {
+				full_name += (full_name.empty() ? "" : ".") + component;
+			}
+			throw InvalidInputException("Parquet field ID mismatch for column \"" + full_name + "\" in file \"" + path +
+			                            "\": field ID " + std::to_string(*element.field_id) +
+			                            " is not a live field in table \"" + table.name + "\"");
+		}
+		auto mismatch = TypeMismatch(element, column);
+		if (mismatch) {
+			throw InvalidInputException("Failed to map column \"" + Prefix(parent) + element.name + "\" from file \"" +
+			                            path + "\" to the column in table \"" + table.name + "\"\n* " + *mismatch);
+		}
+		mapped.push_back({column_path, &column, &element});
+		if (column.type == "struct") {
+			MapColumns(element.children, column.children, column_path);
+		} else if ((column.type == "list" && element.children.size() == 1 && column.children.size() == 1) ||
+		           (column.type == "map" && element.children.size() == 2 && column.children.size() == 2)) {
+			for (idx_t i = 0; i < element.children.size(); i++) {
+				MapColumn(element.children[i], column.children[i], column_path);
+			}
+		}
+	}
+
+	static std::string Prefix(const std::vector<std::string> &parent) {
+		std::string result;
+		for (auto &component : parent) {
+			result += component + ".";
+		}
+		return result;
+	}
+
+	void CollectIds(const std::vector<DLColumn> &columns) {
+		for (auto &column : columns) {
+			live_ids.insert(column.id);
+			CollectIds(column.children);
+		}
+	}
+
+	const DLTableState &table;
+	const std::string &path;
+	bool allow_missing;
+	bool ignore_extra;
+	std::set<int64_t> live_ids;
+};
+
+DLFile AddedFile(Connection &conn, const DLTableState &table, const std::string &path, bool allow_missing,
+                 bool ignore_extra) {
+	DLFile file;
+	file.path = path;
+	auto metadata = FetchAll(conn.Execute("SELECT num_rows, file_size_bytes, footer_size FROM parquet_file_metadata(" +
+	                                      SQLString(path) + ")"));
+	if (metadata.empty()) {
+		throw InvalidInputException("Failed to add data files: \"" + path + "\" is not a Parquet file");
+	}
+	file.record_count = GetInt(metadata[0][0], 0);
+	file.file_size = GetInt(metadata[0][1], 0);
+	file.footer_size = GetInt(metadata[0][2], 0);
+	auto schema_rows = FetchAll(conn.Execute("SELECT name, field_id, repetition_type, converted_type, logical_type, "
+	                                         "duckdb_type, num_children FROM parquet_schema(" +
+	                                         SQLString(path) + ") ORDER BY column_id"));
+	if (schema_rows.empty()) {
+		throw InvalidInputException("Failed to add data files: \"" + path + "\" has no schema");
+	}
+	idx_t pos = 0;
+	int64_t next_leaf = 0;
+	auto root = ReadParquetElement(schema_rows, pos, next_leaf);
+	for (auto &child : root.children) {
+		child = ReaderElement(std::move(child));
+	}
+	AddFilesMapper mapper(table, path, allow_missing, ignore_extra);
+	mapper.MapColumns(root.children, table.columns, {});
+	// the statistics of the leaves, combined over the row groups
+	std::string stats_sql;
+	std::vector<const AddedColumn *> leaves;
+	for (auto &added : mapper.mapped) {
+		file.name_map.emplace_back(added.path, added.column->id);
+		if (added.element->leaf < 0 || !added.column->children.empty()) {
+			continue;
+		}
+		auto type = added.column->DuckDBType();
+		auto filter = " FILTER (WHERE column_id = " + std::to_string(added.element->leaf) + ")";
+		auto bound = [&](const std::string &agg, const std::string &field, const std::string &exact) {
+			return "CASE WHEN bool_and(" + field + " IS NOT NULL AND " + exact + " IS NOT false)" + filter + " THEN " +
+			       agg + "(TRY_CAST(" + field + " AS " + type + "))" + filter + "::VARCHAR END";
+		};
+		stats_sql += std::string(leaves.empty() ? "" : ", ") + "sum(stats_null_count)" + filter + ", count(*)" +
+		             filter + " = count(stats_null_count)" + filter + ", sum(num_values)" + filter +
+		             ", sum(total_compressed_size)" + filter + ", " + bound("min", "stats_min_value", "min_is_exact") +
+		             ", " + bound("max", "stats_max_value", "max_is_exact") + ", bool_or(stats_nan_count > 0)" + filter;
+		leaves.push_back(&added);
+	}
+	if (!leaves.empty() && file.record_count > 0) {
+		auto stats = FetchAll(conn.Execute("SELECT " + stats_sql + " FROM parquet_metadata(" + SQLString(path) + ")"));
+		for (idx_t i = 0; i < leaves.size(); i++) {
+			auto &column = *leaves[i]->column;
+			auto row = &stats[0][i * 7];
+			auto &values = file.column_statistics[column.id];
+			bool has_null_count = !row[0].IsNull() && GetText(row[1]) == "true";
+			if (has_null_count) {
+				values["null_count"] = GetText(row[0]);
+				if (!column.nulls_allowed && GetInt(row[0]) > 0) {
+					throw Exception(DUCKDB_V2_ERROR_DATABASE_CONSTRAINT,
+					                "NOT NULL constraint failed: " + table.name + "." + column.name);
+				}
+			}
+			if (!row[2].IsNull()) {
+				values["num_values"] = GetText(row[2]);
+			}
+			if (!row[3].IsNull()) {
+				values["column_size_bytes"] = GetText(row[3]);
+			}
+			if (!row[4].IsNull()) {
+				values["min"] = GetText(row[4]);
+			}
+			if (!row[5].IsNull()) {
+				values["max"] = GetText(row[5]);
+			}
+			if (!row[6].IsNull()) {
+				values["contains_nan"] = GetText(row[6]);
+			}
+		}
+	}
+	// a NOT NULL column the footer has no null count for is read
+	for (auto &added : mapper.mapped) {
+		if (added.path.size() != 1 || added.column->nulls_allowed) {
+			continue;
+		}
+		auto stats = file.column_statistics.find(added.column->id);
+		if (stats != file.column_statistics.end() && stats->second.count("null_count")) {
+			continue;
+		}
+		auto nulls = FetchAll(conn.Execute("SELECT count(*) FROM read_parquet(" + SQLString(path) + ") WHERE " +
+		                                   SQLIdentifier(added.path[0]) + " IS NULL"));
+		if (GetInt(nulls[0][0], 0) > 0) {
+			throw Exception(DUCKDB_V2_ERROR_DATABASE_CONSTRAINT,
+			                "NOT NULL constraint failed: " + table.name + "." + added.column->name);
+		}
+	}
+	// a table column the file lacks reads as its initial default
+	return file;
+}
+
+void AddDataFilesBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto &database = DuckLakeDatabase::Find(context, CatalogArgument(input));
+	auto table_name = input.GetConstantArgument(1);
+	if (table_name.IsNull()) {
+		throw InvalidInputException("Table name cannot be NULL");
+	}
+	auto file_list = input.GetConstantArgument(2);
+	if (file_list.IsNull()) {
+		throw InvalidInputException("File list cannot be NULL");
+	}
+	std::vector<std::string> globs;
+	auto list_type = file_list.GetLogicalType();
+	if (list_type.GetTypeId() == LogicalTypeId::VARCHAR) {
+		globs.push_back(file_list.ToText());
+	} else if (list_type.GetTypeId() == LogicalTypeId::LIST &&
+	           list_type.GetListChildType().GetTypeId() == LogicalTypeId::VARCHAR) {
+		for (idx_t i = 0; i < file_list.GetChildCount(); i++) {
+			globs.push_back(file_list.GetChild(i).ToText());
+		}
+	} else {
+		throw InvalidInputException("File list must be a string or a list of strings");
+	}
+	CheckNotNull(input, "allow_missing", "boolean");
+	CheckNotNull(input, "ignore_extra_columns", "boolean");
+	CheckNotNull(input, "hive_partitioning", "boolean");
+	auto allow_missing = NamedBool(input, "allow_missing");
+	auto ignore_extra = NamedBool(input, "ignore_extra_columns");
+	auto &transaction = database.GetTransaction(context, true).Cast<DuckLakeTransaction>();
+	transaction.CheckWritable("add data files");
+	auto &catalog = transaction.GetCatalog(context);
+	auto schema_name = NamedArgument(input, "schema");
+	auto schema = catalog.FindSchema(schema_name.value_or("main"));
+	auto table = schema ? catalog.FindTable(*schema, table_name.ToText()) : nullptr;
+	if (!table) {
+		std::string candidates;
+		for (auto &other : catalog.tables) {
+			if (!other->dropped && Lower(other->name) == Lower(table_name.ToText())) {
+				candidates += (candidates.empty() ? "" : " or ") + other->schema->name + "." + other->name;
+			}
+		}
+		throw Exception(DUCKDB_V2_ERROR_DATABASE_CATALOG,
+		                "Table with name " + table_name.ToText() + " does not exist!" +
+		                    (candidates.empty() ? "" : "\nDid you mean \"" + candidates + "\"?"));
+	}
+	auto conn = context.Connect();
+	std::vector<DLFile> files;
+	std::set<std::string> seen;
+	for (auto &glob : globs) {
+		auto paths = FetchAll(conn.Execute("SELECT file FROM glob(" + SQLString(glob) + ") ORDER BY file"));
+		if (paths.empty()) {
+			throw IOException("No files found that match the pattern \"" + glob + "\"");
+		}
+		for (auto &path : paths) {
+			auto file_path = GetText(path[0]);
+			if (!seen.insert(file_path).second) {
+				continue;
+			}
+			files.push_back(AddedFile(conn, *table, file_path, allow_missing, ignore_extra));
+		}
+	}
+	{
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		for (auto &file : files) {
+			if (file.record_count > 0) {
+				table->new_files.push_back(std::move(file));
+			}
+		}
+	}
+	input.ReplaceWithQuery("SELECT NULL::VARCHAR AS filename WHERE false");
+}
+
 } // namespace
 
 void RegisterMaintenanceFunctions(Extension &extension, Factory &factory) {
@@ -1191,6 +1678,10 @@ void RegisterMaintenanceFunctions(Extension &extension, Factory &factory) {
 	                    change_types);
 	RegisterBindReplace(extension, factory, "ducklake_table_deletions", TableDeletionsBindReplace, 5, {}, change_types);
 	RegisterBindReplace(extension, factory, "ducklake_table_changes", TableChangesBindReplace, 5, {}, change_types);
+	RegisterBindReplace(extension, factory, "ducklake_add_data_files", AddDataFilesBindReplace, 3,
+	                    {"schema", "allow_missing BOOLEAN=false", "ignore_extra_columns BOOLEAN=false",
+	                     "hive_partitioning BOOLEAN=true"},
+	                    {"VARCHAR", "VARCHAR", "ANY"});
 }
 
 } // namespace ducklake_v2

@@ -76,6 +76,9 @@ struct DLColumn {
 	std::string DuckDBType() const;
 };
 
+//! Whether a top-level column has the name, case-insensitively
+bool HasColumnNamed(const std::vector<DLColumn> &columns, const std::string &name);
+
 //! Builds a column of a new table from its DuckDB type, numbering it and its
 //! nested fields from next_id
 DLColumn MakeColumn(const std::string &name, const LogicalType &type, int64_t &next_id);
@@ -118,6 +121,10 @@ struct DLFile {
 	int64_t file_size = 0;
 	int64_t footer_size = 0;
 	int64_t row_id_start = 0;
+	//! False for a file whose metadata has no row_id_start
+	bool has_row_id_start = true;
+	//! The snapshot that added the file; -1 for a file the transaction wrote
+	int64_t begin_snapshot = -1;
 	//! For a compacted file holding the rows of several snapshots: the newest
 	//! of them, while its rows record their own
 	int64_t partial_max = -1;
@@ -132,6 +139,10 @@ struct DLFile {
 	int64_t partition_id = -1;
 	//! The value of each partition key, by key index; nothing for NULL
 	std::vector<std::optional<std::string>> partition_values;
+	//! For a file added by ducklake_add_data_files: the column id each of its columns is read as, by path, parents
+	//! first; and the id of the mapping in the metadata
+	std::vector<std::pair<std::vector<std::string>, int64_t>> name_map;
+	int64_t mapping_id = -1;
 };
 
 //! A delete file the transaction wrote, holding every row deleted from a data
@@ -407,6 +418,9 @@ private:
 	Connection &GetConnection(Context &context);
 	void LoadCatalog(Context &context, DLCatalogState &state, int64_t snapshot);
 	void LoadFiles(Context &context, DLTableState &table);
+	//! The name maps of ducklake_name_mapping, by mapping id
+	std::map<int64_t, std::vector<std::pair<std::vector<std::string>, int64_t>>>
+	LoadNameMaps(Context &context, const std::set<int64_t> &mapping_ids);
 	bool HasChanges() const;
 	//! Whether the transaction only appends files to tables, so it can retry on a
 	//! newer snapshot
@@ -480,6 +494,8 @@ private:
 //! and the row id of each row, by their reserved field ids
 constexpr int64_t SNAPSHOT_ID_FIELD_ID = 2147483539;
 constexpr int64_t ROW_ID_FIELD_ID = 2147483540;
+//! The row id of the first row the transaction inserts into a table, until the commit assigns the real ones
+constexpr int64_t TRANSACTION_LOCAL_ROW_ID_START = 1000000000000000000;
 constexpr const char *SNAPSHOT_ID_COLUMN = "_ducklake_internal_snapshot_id";
 constexpr const char *ROW_ID_COLUMN = "_ducklake_internal_row_id";
 
