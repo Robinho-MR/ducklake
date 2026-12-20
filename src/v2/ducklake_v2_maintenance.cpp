@@ -49,9 +49,6 @@ private:
 	bool finished = false;
 };
 
-//! The default of a timestamp option, telling an omitted one from an explicit
-//! NULL
-constexpr const char *UNSET_TIMESTAMP = "-infinity";
 
 std::optional<Value> NamedValue(TableFunction::BindReplaceInput &input, const std::string &name) {
 	auto index = input.FindArg(name);
@@ -59,7 +56,11 @@ std::optional<Value> NamedValue(TableFunction::BindReplaceInput &input, const st
 		return std::nullopt;
 	}
 	auto value = input.TryGetConstantArgument(*index);
-	if (!value || value->IsNull() || value->ToText() == UNSET_TIMESTAMP) {
+	if (!value) {
+		return std::nullopt;
+	}
+	CheckNamedNotNull(name, *value);
+	if (IsUnsetArgument(*value)) {
 		return std::nullopt;
 	}
 	return value;
@@ -457,20 +458,21 @@ std::vector<CompactionTable> CompactionTables(TableFunction::BindReplaceInput &i
 	if (with_table) {
 		auto table_name = input.GetConstantArgument(1);
 		if (table_name.IsNull()) {
-			throw InvalidInputException("The table name cannot be NULL");
+			throw BinderException("Table cannot be NULL");
 		}
 		auto schema = catalog.FindSchema(schema_name.value_or("main"));
 		auto table = schema ? catalog.FindTable(*schema, table_name.ToText()) : nullptr;
 		if (!table) {
+			CheckNotView(catalog, schema.get(), table_name.ToText());
 			std::string candidates;
 			for (auto &other : catalog.tables) {
 				if (!other->dropped && other->name == table_name.ToText()) {
 					candidates += (candidates.empty() ? "" : " or ") + other->schema->name + "." + other->name;
 				}
 			}
-			throw InvalidInputException("Table \"" + table_name.ToText() + "\" not found in DuckLake \"" +
-			                            transaction.database.name + "\"" +
-			                            (candidates.empty() ? "" : "\nDid you mean \"" + candidates + "\"?"));
+			throw Exception(DUCKDB_V2_ERROR_DATABASE_CATALOG,
+			                "Table with name " + table_name.ToText() + " does not exist!" +
+			                    (candidates.empty() ? "" : "\nDid you mean \"" + candidates + "\"?"));
 		}
 		result.push_back({schema, table});
 		return result;
@@ -997,21 +999,9 @@ int64_t ResolveChangeBound(DuckLakeTransaction &transaction, Context &context, c
 		throw InvalidInputException("The snapshot bounds of a change feed cannot be NULL");
 	}
 	auto type = value.GetLogicalType().GetTypeId();
-	if (type != LogicalTypeId::TIMESTAMP_TZ && type != LogicalTypeId::TIMESTAMP && type != LogicalTypeId::DATE &&
-	    type != LogicalTypeId::VARCHAR) {
-		return GetInt(value);
-	}
-	auto time = SQLString(value.ToText()) + "::TIMESTAMPTZ";
-	auto rows = transaction.Query(context, lower ? "SELECT min(snapshot_id) FROM {METADATA_CATALOG}.ducklake_snapshot "
-	                                               "WHERE snapshot_time >= " +
-	                                                   time
-	                                             : "SELECT max(snapshot_id) FROM "
-	                                               "{METADATA_CATALOG}.ducklake_snapshot WHERE snapshot_time <= " +
-	                                                   time);
-	if (rows.empty() || rows[0][0].IsNull()) {
-		return lower ? std::numeric_limits<int64_t>::max() : -1;
-	}
-	return GetInt(rows[0][0]);
+	bool is_time = type == LogicalTypeId::TIMESTAMP_TZ || type == LogicalTypeId::TIMESTAMP ||
+	               type == LogicalTypeId::DATE || type == LogicalTypeId::VARCHAR;
+	return transaction.ResolveSnapshot(context, is_time ? "timestamp" : "version", value, lower);
 }
 
 struct ChangeFeed {
@@ -1682,6 +1672,7 @@ void AddDataFilesBindReplace(TableFunction::BindReplaceInput &input) {
 	auto schema = catalog.FindSchema(schema_name.value_or("main"));
 	auto table = schema ? catalog.FindTable(*schema, table_name.ToText()) : nullptr;
 	if (!table) {
+		CheckNotView(catalog, schema.get(), table_name.ToText());
 		std::string candidates;
 		for (auto &other : catalog.tables) {
 			if (!other->dropped && Lower(other->name) == Lower(table_name.ToText())) {
@@ -1742,7 +1733,9 @@ void FlushInlinedDataBindReplace(TableFunction::BindReplaceInput &input) {
 		tables.push_back(table);
 	}
 	if (table_name && tables.empty()) {
-		throw InvalidInputException("Table \"" + *table_name + "\" not found in DuckLake \"" + database.name + "\"");
+		auto schema = catalog.FindSchema(schema_name.value_or("main"));
+		CheckNotView(catalog, schema.get(), *table_name);
+		throw Exception(DUCKDB_V2_ERROR_DATABASE_CATALOG, "Table with name " + *table_name + " does not exist!");
 	}
 	MetadataWriter writer(context, database);
 	CompactionSnapshot snapshot(writer);

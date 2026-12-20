@@ -1,6 +1,8 @@
 #include "ducklake_v2.hpp"
 
 #include <chrono>
+#include <cmath>
+#include <random>
 #include <regex>
 #include <thread>
 
@@ -32,6 +34,45 @@ std::string DLColumn::DuckDBType() const {
 		return "MAP(" + children[0].DuckDBType() + ", " + children[1].DuckDBType() + ")";
 	}
 	return FromDuckLakeType(type);
+}
+
+std::optional<std::string> DLColumn::DefaultSQL(Factory &factory) const {
+	if (!default_value || default_value_type == "expression") {
+		return default_value;
+	}
+	auto &text = *default_value;
+	auto duckdb_type = DuckDBType();
+	// a literal is typed by its column when the column type prints it the same
+	try {
+		auto parsed = factory.ParseType(duckdb_type);
+		auto typed = Value::Create(factory, varchar_t(text)).Cast(factory, parsed);
+		if (typed.ToText() == text) {
+			switch (parsed.GetTypeId()) {
+			case LogicalTypeId::INTEGER:
+			case LogicalTypeId::BOOLEAN:
+				return text;
+			case LogicalTypeId::VARCHAR:
+				return SQLString(text);
+			case LogicalTypeId::TINYINT:
+			case LogicalTypeId::SMALLINT:
+			case LogicalTypeId::BIGINT:
+			case LogicalTypeId::HUGEINT:
+			case LogicalTypeId::UTINYINT:
+			case LogicalTypeId::USMALLINT:
+			case LogicalTypeId::UINTEGER:
+			case LogicalTypeId::UBIGINT:
+			case LogicalTypeId::UHUGEINT:
+			case LogicalTypeId::FLOAT:
+			case LogicalTypeId::DOUBLE:
+			case LogicalTypeId::DECIMAL:
+				return "CAST(" + text + " AS " + duckdb_type + ")";
+			default:
+				return "CAST(" + SQLString(text) + " AS " + duckdb_type + ")";
+			}
+		}
+	} catch (...) {
+	}
+	return SQLString(text);
 }
 
 DLColumn MakeColumn(const std::string &name, const LogicalType &type, int64_t &next_id) {
@@ -89,6 +130,12 @@ std::shared_ptr<DLViewState> DLCatalogState::FindView(const DLSchemaState &schem
 		}
 	}
 	return nullptr;
+}
+
+void CheckNotView(const DLCatalogState &catalog, const DLSchemaState *schema, const std::string &name) {
+	if (schema && catalog.FindView(*schema, name)) {
+		throw Exception(DUCKDB_V2_ERROR_DATABASE_CATALOG, "\"" + name + "\" is a View, not a table");
+	}
 }
 
 std::shared_ptr<DLMacroState> DLCatalogState::FindMacro(const DLSchemaState &schema, const std::string &name,
@@ -160,8 +207,8 @@ static VirtualTableInfo MakeTableInfo(Factory &factory, DuckLakeDatabase &databa
 		if (!column.nulls_allowed) {
 			info.SetColumnNotNull(i);
 		}
-		if (column.default_value) {
-			info.SetColumnDefault(i, *column.default_value);
+		if (auto default_sql = column.DefaultSQL(factory)) {
+			info.SetColumnDefault(i, *default_sql);
 		}
 		if (column.comment) {
 			info.SetColumnComment(i, *column.comment);
@@ -338,7 +385,50 @@ bool IsLiteralSQL(const std::string &sql) {
 	return std::regex_match(sql, LITERAL);
 }
 
+NotImplementedException NonLiteralAddColumnDefault() {
+	return NotImplementedException("We cannot add a column with a non-literal default value. Add the column and "
+	                               "then explicitly set the default for new values using \"ALTER ... SET DEFAULT\"");
+}
+
 } // namespace
+
+//! Sets the default of a column from its SQL: a literal is kept as its value text. `initial` also sets the default
+//! of the existing rows; `add_column` refuses a default that is not a literal.
+static void SetColumnDefault(Context &context, DLColumn &column, std::optional<std::string_view> default_sql,
+                             bool initial, bool add_column) {
+	if (!default_sql) {
+		column.default_value.reset();
+		column.default_value_type = "literal";
+		return;
+	}
+	if (column.type == "struct" || column.type == "list" || column.type == "map") {
+		auto name = column.type == "struct" ? "STRUCT" : column.type == "list" ? "LIST" : "MAP";
+		throw NotImplementedException(std::string("Default value for ") + name + " type not supported");
+	}
+	auto sql = std::string(*default_sql);
+	if (!IsLiteralSQL(sql)) {
+		if (add_column) {
+			throw NonLiteralAddColumnDefault();
+		}
+		column.default_value = sql;
+		column.default_value_type = "expression";
+		return;
+	}
+	auto conn = context.Connect();
+	auto rows = FetchAll(conn.Execute("SELECT (" + sql + ")::VARCHAR, CAST((" + sql + ") AS " + column.DuckDBType() +
+	                                  ")::VARCHAR"));
+	column.default_value_type = "literal";
+	column.default_value.reset();
+	if (!rows[0][0].IsNull()) {
+		column.default_value = GetText(rows[0][0]);
+	}
+	if (initial) {
+		column.initial_default.reset();
+		if (!rows[0][1].IsNull()) {
+			column.initial_default = GetText(rows[0][1]);
+		}
+	}
+}
 
 VirtualFunctionEntry &DuckLakeSchema::CreateMacro(MacroCreateInput &input) {
 	auto &context = input.GetContext();
@@ -478,9 +568,7 @@ VirtualTableEntry &DuckLakeSchema::CreateTable(TableCreateInput &input) {
 		}
 		auto column = MakeColumn(std::string(input.GetColumnName(i)), input.GetColumnType(i), table->next_column_id);
 		column.nulls_allowed = !input.IsColumnNotNull(i);
-		if (auto default_value = input.GetColumnDefault(i)) {
-			column.default_value = std::string(*default_value);
-		}
+		SetColumnDefault(context, column, input.GetColumnDefault(i), true, false);
 		table->columns.push_back(std::move(column));
 	}
 	auto partition = ParsePartitionKeys(input.GetKeys(TableClause::PARTITIONED_BY), table->columns);
@@ -525,7 +613,12 @@ void DuckLakeSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) 
 	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
 	transaction.CheckWritable("DROP TABLE");
 	auto &ducklake_table = table.Cast<DuckLakeTable>();
-	ducklake_table.state->dropped = true;
+	auto &state = *ducklake_table.state;
+	// the rows and deletes the transaction wrote go with the table
+	transaction.RemoveUncommittedFiles(input.GetContext(), state);
+	state.new_files.clear();
+	state.new_deletes.clear();
+	state.dropped = true;
 }
 
 void DuckLakeSchema::DropView(VirtualViewEntry &view, ViewDropInput &input) {
@@ -608,10 +701,25 @@ static bool IsWideningPromotion(const std::string &source, const std::string &ta
 	return false;
 }
 
+//! Whether DuckDB's implicit casts widen the source type to the target, as the original allows a type change: the
+//! common type of both is the target
+static bool IsImplicitPromotion(Connection *conn, const std::string &source_sql, const std::string &target_sql) {
+	if (!conn) {
+		return false;
+	}
+	try {
+		auto rows = FetchAll(conn->Execute("SELECT typeof([NULL::" + source_sql + ", NULL::" + target_sql +
+		                                   "][1]) = typeof(NULL::" + target_sql + ")"));
+		return !rows.empty() && rows[0][0].ToText() == "true";
+	} catch (...) {
+		return false;
+	}
+}
+
 //! Changes `column` to `type`: the fields that stay keep their ids (matched by
 //! name), new ones are numbered from next_id and the others are dropped.
 //! Returns whether anything changed.
-static bool EvolveColumn(DLColumn &column, const LogicalType &type, int64_t &next_id) {
+static bool EvolveColumn(DLColumn &column, const LogicalType &type, int64_t &next_id, Connection *conn) {
 	auto new_type = ToDuckLakeType(type);
 	auto type_id = type.GetTypeId();
 	bool nested = type_id == LogicalTypeId::STRUCT || type_id == LogicalTypeId::LIST || type_id == LogicalTypeId::MAP;
@@ -623,7 +731,8 @@ static bool EvolveColumn(DLColumn &column, const LogicalType &type, int64_t &nex
 		if (new_type == column.type) {
 			return false;
 		}
-		if (!IsWideningPromotion(column.type, new_type)) {
+		if (!IsWideningPromotion(column.type, new_type) &&
+		    !IsImplicitPromotion(conn, column.DuckDBType(), type.ToText())) {
 			throw InvalidInputException("Cannot change type of column " + column.name + " from " + column.DuckDBType() +
 			                            " to " + type.ToText() + " - only widening type promotions are allowed");
 		}
@@ -632,11 +741,11 @@ static bool EvolveColumn(DLColumn &column, const LogicalType &type, int64_t &nex
 	}
 	bool changed = false;
 	if (type_id == LogicalTypeId::LIST) {
-		return EvolveColumn(column.children[0], type.GetListChildType(), next_id);
+		return EvolveColumn(column.children[0], type.GetListChildType(), next_id, conn);
 	}
 	if (type_id == LogicalTypeId::MAP) {
-		changed = EvolveColumn(column.children[0], type.GetMapKeyType(), next_id);
-		return EvolveColumn(column.children[1], type.GetMapValueType(), next_id) || changed;
+		changed = EvolveColumn(column.children[0], type.GetMapKeyType(), next_id, conn);
+		return EvolveColumn(column.children[1], type.GetMapValueType(), next_id, conn) || changed;
 	}
 	// the existing fields keep their order, and new fields go after them
 	std::vector<DLColumn> children;
@@ -654,7 +763,7 @@ static bool EvolveColumn(DLColumn &column, const LogicalType &type, int64_t &nex
 		}
 		auto index = static_cast<idx_t>(existing - column.children.begin());
 		kept[index] = true;
-		changed = EvolveColumn(*existing, type.GetStructChildType(i), next_id) || changed;
+		changed = EvolveColumn(*existing, type.GetStructChildType(i), next_id, conn) || changed;
 	}
 	for (idx_t i = 0; i < column.children.size(); i++) {
 		if (kept[i]) {
@@ -761,10 +870,7 @@ void DuckLakeSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input
 	}
 	case Alteration::ADD_COLUMN: {
 		auto column = MakeColumn(std::string(input.GetNewName()), input.GetColumnType(), state_table.next_column_id);
-		if (auto default_value = input.GetColumnDefault()) {
-			column.default_value = std::string(*default_value);
-			column.initial_default = std::string(*default_value);
-		}
+		SetColumnDefault(input.GetContext(), column, input.GetColumnDefault(), true, true);
 		state_table.columns.push_back(std::move(column));
 		break;
 	}
@@ -783,20 +889,25 @@ void DuckLakeSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input
 		}
 		auto &column = find_field();
 		auto evolved = column;
-		if (!EvolveColumn(evolved, input.GetColumnType(), state_table.next_column_id)) {
+		auto conn = input.GetContext().Connect();
+		if (!EvolveColumn(evolved, input.GetColumnType(), state_table.next_column_id, &conn)) {
 			return;
 		}
 		column = std::move(evolved);
 		break;
 	}
 	case Alteration::SET_COLUMN_DEFAULT: {
-		auto &column = find_field();
-		auto default_value = input.GetColumnDefault();
-		if (default_value) {
-			column.default_value = std::string(*default_value);
-		} else {
-			column.default_value.reset();
+		if (input.GetColumnPath().size() > 1) {
+			throw NotImplementedException("Setting a default value on a nested field is not yet supported");
 		}
+		auto &column = find_field();
+		// a column added in this transaction only takes a default that ADD COLUMN takes
+		bool added = false;
+		if (!state_table.created) {
+			added = std::none_of(state_table.committed_columns.begin(), state_table.committed_columns.end(),
+			                     [&](const DLColumn &committed) { return committed.id == column.id; });
+		}
+		SetColumnDefault(input.GetContext(), column, input.GetColumnDefault(), false, added);
 		break;
 	}
 	case Alteration::SET_COLUMN_NOT_NULL:
@@ -827,10 +938,7 @@ void DuckLakeSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input
 	case Alteration::ADD_FIELD: {
 		auto &parent = find_field();
 		auto field = MakeColumn(std::string(input.GetNewName()), input.GetColumnType(), state_table.next_column_id);
-		if (auto default_value = input.GetColumnDefault()) {
-			field.default_value = std::string(*default_value);
-			field.initial_default = std::string(*default_value);
-		}
+		SetColumnDefault(input.GetContext(), field, input.GetColumnDefault(), true, true);
 		parent.children.push_back(std::move(field));
 		break;
 	}
@@ -989,18 +1097,38 @@ const DLSnapshot &DuckLakeTransaction::GetSnapshot(Context &context) {
 
 int64_t DuckLakeTransaction::ResolveAtClause(Context &context, const AtClause &at_clause) {
 	auto unit = Lower(std::string(at_clause.GetUnit()));
-	auto value = at_clause.GetValue();
+	if (unit != "version" && unit != "timestamp") {
+		throw InvalidInputException("Unsupported AT clause unit - " + unit);
+	}
+	return ResolveSnapshot(context, unit, at_clause.GetValue(), false);
+}
+
+int64_t DuckLakeTransaction::ResolveSnapshot(Context &context, const std::string &unit, const Value &value,
+                                             bool lower_bound) {
+	// like the original, only the snapshots the transaction can see are found
+	auto visible = " AND snapshot_id <= " + std::to_string(GetSnapshot(context).id);
 	std::vector<std::vector<Value>> rows;
 	if (unit == "version") {
-		rows = Query(context, "SELECT snapshot_id FROM {METADATA_CATALOG}.ducklake_snapshot "
-		                      "WHERE snapshot_id = " +
-		                          std::to_string(GetInt(value)));
-	} else if (unit == "timestamp") {
-		rows = Query(context, "SELECT max(snapshot_id) FROM {METADATA_CATALOG}.ducklake_snapshot "
-		                      "WHERE snapshot_time <= " +
-		                          SQLString(value.ToText()) + "::TIMESTAMPTZ HAVING count(*) > 0");
+		rows = Query(context, "SELECT snapshot_id FROM {METADATA_CATALOG}.ducklake_snapshot WHERE snapshot_id = " +
+		                          std::to_string(GetInt(value)) + visible);
 	} else {
-		throw InvalidInputException("Unsupported AT clause unit - " + unit);
+		// a value without a time zone is a time of the client's time zone
+		std::string time;
+		auto type = value.GetLogicalType().GetTypeId();
+		if (type == LogicalTypeId::TIMESTAMP_TZ || type == LogicalTypeId::VARCHAR) {
+			time = SQLString(value.ToText()) + "::TIMESTAMPTZ";
+		} else {
+			auto time_zone = context.GetConfig().GetOption("TimeZone").value.ToText();
+			time = "timezone(" + SQLString(time_zone) + ", " + SQLString(value.ToText()) + "::TIMESTAMP)";
+		}
+		auto future = Query(context, "SELECT " + time + " > now()");
+		if (!future.empty() && !future[0][0].IsNull() && future[0][0].ToText() == "true") {
+			throw InvalidInputException("Cannot time travel to a future timestamp: " + value.ToText());
+		}
+		rows = Query(context, "SELECT snapshot_id FROM {METADATA_CATALOG}.ducklake_snapshot WHERE snapshot_time::TIMESTAMPTZ " +
+		                          std::string(lower_bound ? ">" : "<") + "= " + time + visible +
+		                          " ORDER BY snapshot_time::TIMESTAMPTZ " + (lower_bound ? "ASC" : "DESC") +
+		                          " LIMIT 1");
 	}
 	if (rows.empty() || rows[0][0].IsNull()) {
 		throw InvalidInputException("No snapshot found at " + unit + " " + value.ToText());
@@ -1078,7 +1206,7 @@ void DuckLakeTransaction::LoadCatalog(Context &context, DLCatalogState &state, i
 	std::map<int64_t, std::vector<std::pair<int64_t, DLColumn>>> column_rows;
 	for (auto &row : Query(context, "SELECT table_id, column_id, column_name, column_type, "
 	                                "initial_default, "
-	                                "default_value, nulls_allowed, parent_column FROM "
+	                                "default_value, nulls_allowed, parent_column, default_value_type FROM "
 	                                "{METADATA_CATALOG}.ducklake_column WHERE" +
 	                                    filter + "ORDER BY table_id ASC, column_order ASC")) {
 		DLColumn column;
@@ -1090,6 +1218,12 @@ void DuckLakeTransaction::LoadCatalog(Context &context, DLCatalogState &state, i
 		}
 		if (!row[5].IsNull()) {
 			column.default_value = GetText(row[5]);
+		}
+		if (!row[8].IsNull()) {
+			column.default_value_type = GetText(row[8]);
+			if (column.default_value_type != "literal" && column.default_value_type != "expression") {
+				throw NotImplementedException("Column type " + column.default_value_type + " is not supported");
+			}
 		}
 		column.nulls_allowed = row[6].IsNull() || GetText(row[6]) == "true";
 		column_rows[GetInt(row[0])].emplace_back(GetInt(row[7], -1), std::move(column));
@@ -1335,7 +1469,8 @@ void DuckLakeTransaction::LoadFiles(Context &context, DLTableState &table) {
 	             "d.record_count, d.file_size_bytes, "
 	             "d.footer_size, d.row_id_start, del.delete_file_id, del.path, "
 	             "del.path_is_relative, "
-	             "del.delete_count, d.partial_max, d.partition_id, d.begin_snapshot, d.mapping_id FROM (SELECT * FROM "
+	             "del.delete_count, d.partial_max, d.partition_id, d.begin_snapshot, d.mapping_id, d.file_format FROM "
+	             "(SELECT * FROM "
 	             "{METADATA_CATALOG}.ducklake_data_file WHERE table_id = " +
 	                 std::to_string(table.id) + " AND" + filter +
 	                 ") d LEFT JOIN (SELECT * FROM "
@@ -1345,6 +1480,9 @@ void DuckLakeTransaction::LoadFiles(Context &context, DLTableState &table) {
 	                 "d.file_order ASC NULLS LAST, "
 	                 "d.data_file_id ASC");
 	for (auto &row : rows) {
+		if (!row[15].IsNull() && Lower(GetText(row[15])) != "parquet") {
+			throw NotImplementedException("Unsupported data file format: " + GetText(row[15]));
+		}
 		DLFile file;
 		file.id = GetInt(row[0]);
 		file.path = ResolvePath(table.path, GetText(row[1]), row[2].IsNull() || GetText(row[2]) == "true");
@@ -1516,12 +1654,18 @@ bool DuckLakeTransaction::HasChanges() const {
 	return false;
 }
 
+static std::mt19937_64 &RetryRandom() {
+	thread_local std::mt19937_64 engine {std::random_device {}()};
+	return engine;
+}
+
 void DuckLakeTransaction::Commit(Context &context) {
 	if (!conn) {
 		return;
 	}
 	int64_t attempt = 0;
 	double wait_ms = 0;
+	double backoff = 1;
 	auto has_changes = HasChanges();
 	auto base_snapshot = snapshot.id;
 	while (true) {
@@ -1539,6 +1683,7 @@ void DuckLakeTransaction::Commit(Context &context) {
 			auto max_retries = GetInt(config.GetOption("ducklake_max_retry_count").value, 10);
 			if (attempt == 0) {
 				wait_ms = std::stod(config.GetOption("ducklake_retry_wait_ms").value.ToText());
+				backoff = std::stod(config.GetOption("ducklake_retry_backoff").value.ToText());
 			}
 			std::string message = ex.what();
 			bool conflict =
@@ -1549,6 +1694,17 @@ void DuckLakeTransaction::Commit(Context &context) {
 				} catch (...) {
 				}
 				conn.reset();
+				RemoveAllUncommittedFiles(context);
+				if (conflict && max_retries > 0) {
+					auto *error = dynamic_cast<Exception *>(&ex);
+					auto raw = error && !error->GetRawMessage().empty() ? error->GetRawMessage() : message;
+					auto text = "Failed to commit DuckLake transaction.\nExceeded the maximum retry count of " +
+					            std::to_string(max_retries) +
+					            " set by the ducklake_max_retry_count setting.\n. Consider increasing the value with: "
+					            "e.g., \"SET ducklake_max_retry_count = " +
+					            std::to_string(max_retries * 10) + ";\"\n" + raw;
+					throw Exception(error ? error->GetCode() : DUCKDB_V2_ERROR_DATABASE_TRANSACTION, text, text);
+				}
 				throw;
 			}
 			// another transaction committed first: append on top of its snapshot
@@ -1557,8 +1713,12 @@ void DuckLakeTransaction::Commit(Context &context) {
 			} catch (...) {
 			}
 			conn.reset();
-			std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(wait_ms * 1000)));
-			wait_ms *= std::stod(config.GetOption("ducklake_retry_backoff").value.ToText());
+			// a random share of the wait keeps concurrent committers from retrying in lockstep
+			static constexpr double MAX_WAIT_MS = 60000;
+			std::uniform_real_distribution<double> share(0.5, 1.0);
+			auto sleep_ms = std::min(wait_ms * std::pow(backoff, static_cast<double>(attempt)), MAX_WAIT_MS);
+			sleep_ms = std::max(sleep_ms * share(RetryRandom()), 0.0);
+			std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(sleep_ms * 1000)));
 			attempt++;
 			snapshot_loaded = false;
 			GetSnapshot(context);
@@ -1571,6 +1731,7 @@ void DuckLakeTransaction::Commit(Context &context) {
 					} catch (...) {
 					}
 					conn.reset();
+					RemoveAllUncommittedFiles(context);
 					throw;
 				}
 			}
@@ -1822,7 +1983,28 @@ bool DuckLakeTransaction::IsAppendOnly() const {
 	return true;
 }
 
+void DuckLakeTransaction::RemoveUncommittedFiles(Context &context, DLTableState &table) {
+	for (auto &file : table.new_files) {
+		if (!file.inlined) {
+			RemoveWrittenFile(context, file.path);
+		}
+	}
+	for (auto &entry : table.new_deletes) {
+		RemoveWrittenFile(context, entry.second.path);
+	}
+}
+
+void DuckLakeTransaction::RemoveAllUncommittedFiles(Context &context) {
+	if (!catalog) {
+		return;
+	}
+	for (auto &table : catalog->tables) {
+		RemoveUncommittedFiles(context, *table);
+	}
+}
+
 void DuckLakeTransaction::Rollback(Context &context) {
+	RemoveAllUncommittedFiles(context);
 	if (!conn) {
 		return;
 	}
@@ -1846,7 +2028,7 @@ static void ColumnRows(const std::vector<DLColumn> &columns, int64_t parent, std
 		    std::to_string(column.id) + ", " + SQLString(column.name) + ", " + SQLString(column.type) + ", " +
 		    OptionalText(column.initial_default) + ", " + OptionalText(column.default_value) + ", " +
 		    (column.nulls_allowed ? "true" : "false") + ", " + (parent < 0 ? "NULL" : std::to_string(parent)) + ", " +
-		    (column.default_value ? "'expression'" : "NULL") + ", " + (column.default_value ? "'duckdb'" : "NULL");
+		    SQLString(column.default_value ? column.default_value_type : "literal") + ", 'duckdb'";
 		ColumnRows(column.children, column.id, rows);
 	}
 }
@@ -2644,6 +2826,9 @@ void DuckLakeDatabase::Initialize(Connection &conn, VirtualCatalog::AttachInput 
 	                    "automatic_migration", "busy_timeout", "metadata_parameters"}) {
 		input.GetOption(option);
 	}
+	if (auto busy_timeout = input.GetOption("busy_timeout")) {
+		conn.Execute("SELECT " + busy_timeout->ToSQLString() + "::UBIGINT").Drain();
+	}
 	if (auto encrypted = GetTextOption(input, "encrypted")) {
 		if (Lower(*encrypted) == "true") {
 			throw NotImplementedException("DuckLake on the stable C++ API does not support encryption yet");
@@ -2715,13 +2900,12 @@ void DuckLakeDatabase::Initialize(Connection &conn, VirtualCatalog::AttachInput 
 	                 (metadata_schema.empty() ? std::string() : " AND schema_name = " + SQLString(metadata_schema)) +
 	                 " AND table_name = 'ducklake_metadata'"));
 	if (GetInt(exists[0][0]) == 0) {
-		if (read_only) {
-			throw InvalidInputException("Cannot create a DuckLake in read-only mode: \"" + path +
-			                            "\" holds no DuckLake metadata");
-		}
+		// a read-only attach does not create a DuckLake unless asked to, which then fails on the read-only metadata
 		auto create = GetTextOption(input, "create_if_not_exists");
-		if (create && Lower(*create) == "false") {
-			throw InvalidInputException("DuckLake \"" + path + "\" does not exist");
+		bool create_new = create ? Lower(*create) == "true" : !read_only;
+		if (!create_new) {
+			throw InvalidInputException("Existing DuckLake at metadata catalog \"" + path +
+			                            "\" does not exist - and creating a new DuckLake is explicitly disabled");
 		}
 		data_path = DirectoryPath(given_data_path.value_or(path + ".files"));
 		std::string sql = "BEGIN TRANSACTION;\n";
@@ -2801,8 +2985,36 @@ INSERT INTO {METADATA_CATALOG}.ducklake_snapshot_changes VALUES (0, 'created_sch
 				data_path = DirectoryPath(GetText(row[1]));
 			}
 		}
+		if (given_data_path && !data_path.empty()) {
+			auto given = DirectoryPath(*given_data_path);
+			auto override_path = GetTextOption(input, "override_data_path");
+			if (override_path && Lower(*override_path) == "true") {
+				data_path = given;
+			} else if (given != data_path) {
+				throw InvalidConfigurationException(
+				    "DATA_PATH parameter \"" + *given_data_path +
+				    "\" does not match existing data path in the catalog \"" + data_path +
+				    "\".\nYou can override the DATA_PATH by setting OVERRIDE_DATA_PATH to True.");
+			}
+		}
 		if (data_path.empty()) {
 			data_path = DirectoryPath(given_data_path.value_or(path + ".files"));
+		}
+	}
+	// like the original, a snapshot to attach at must exist
+	if (pinned_version) {
+		auto rows = FetchAll(conn.Execute(
+		    Format("SELECT count(*) FROM {METADATA_CATALOG}.ducklake_snapshot WHERE snapshot_id = " +
+		           std::to_string(std::stoll(*pinned_version)))));
+		if (GetInt(rows[0][0]) == 0) {
+			throw InvalidInputException("No snapshot found at version " + *pinned_version);
+		}
+	} else if (pinned_time) {
+		auto rows = FetchAll(conn.Execute(
+		    Format("SELECT count(*) FROM {METADATA_CATALOG}.ducklake_snapshot WHERE snapshot_time <= " +
+		           SQLString(*pinned_time) + "::TIMESTAMPTZ")));
+		if (GetInt(rows[0][0]) == 0) {
+			throw InvalidInputException("No snapshot found at timestamp " + *pinned_time);
 		}
 	}
 }
@@ -2903,17 +3115,29 @@ void DuckLakeDatabase::DropSchema(VirtualSchemaEntry &schema_entry, SchemaDropIn
 			views.push_back(view.get());
 		}
 	}
-	if ((!tables.empty() || !views.empty()) && !input.IsCascade()) {
+	std::vector<DLMacroState *> macros;
+	for (auto &macro : catalog.macros) {
+		if (!macro->dropped && macro->schema.get() == &schema) {
+			macros.push_back(macro.get());
+		}
+	}
+	if ((!tables.empty() || !views.empty() || !macros.empty()) && !input.IsCascade()) {
 		throw InvalidInputException("Cannot drop schema \"" + schema.name +
 		                            "\" because there are entries that depend on "
 		                            "it. Use DROP...CASCADE to drop all "
 		                            "dependents.");
 	}
 	for (auto table : tables) {
+		transaction.RemoveUncommittedFiles(context, *table);
+		table->new_files.clear();
+		table->new_deletes.clear();
 		table->dropped = true;
 	}
 	for (auto view : views) {
 		view->dropped = true;
+	}
+	for (auto macro : macros) {
+		macro->dropped = true;
 	}
 	schema.dropped = true;
 }

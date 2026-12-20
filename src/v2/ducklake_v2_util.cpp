@@ -116,6 +116,9 @@ std::string ToDuckLakeType(const LogicalType &type) {
 	case LogicalTypeId::INTERVAL:
 		return "interval";
 	case LogicalTypeId::VARCHAR:
+		if (type.GetParamCount() > 0) {
+			throw InvalidInputException("Collations are not supported in DuckLake storage");
+		}
 		return "varchar";
 	case LogicalTypeId::BLOB:
 		return "blob";
@@ -132,7 +135,7 @@ std::string ToDuckLakeType(const LogicalType &type) {
 	case LogicalTypeId::MAP:
 		return "map";
 	default:
-		throw InvalidInputException("DuckLake does not support the type " + type.ToText());
+		throw InvalidInputException("Failed to convert DuckDB type to DuckLake - unsupported type " + type.ToText());
 	}
 }
 
@@ -177,7 +180,7 @@ std::string FromDuckLakeType(const std::string &type) {
 	if (lower.rfind("decimal(", 0) == 0) {
 		return "DECIMAL" + type.substr(7);
 	}
-	throw InvalidInputException("DuckLake type \"" + type + "\" is not supported");
+	throw InvalidInputException("Failed to parse DuckLake type - unsupported type '" + type + "'");
 }
 
 void ExecuteAll(Connection &conn, const std::string &sql) {

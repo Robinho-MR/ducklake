@@ -66,7 +66,11 @@ struct DLColumn {
 	//! for a nested column
 	std::string type;
 	bool nulls_allowed = true;
+	//! The value text of a literal default, or the SQL of an expression default
 	std::optional<std::string> default_value;
+	//! "literal" or "expression"
+	std::string default_value_type = "literal";
+	//! The value text of the default of the rows that predate the column
 	std::optional<std::string> initial_default;
 	std::optional<std::string> comment;
 	//! Whether the transaction set the comment
@@ -75,6 +79,8 @@ struct DLColumn {
 
 	//! The DuckDB type of the column, as SQL
 	std::string DuckDBType() const;
+	//! The default as the SQL of an expression
+	std::optional<std::string> DefaultSQL(Factory &factory) const;
 };
 
 //! Whether a top-level column has the name, case-insensitively
@@ -326,6 +332,9 @@ struct DLCatalogState {
 	std::shared_ptr<DLViewState> FindView(const DLSchemaState &schema, const std::string &name) const;
 };
 
+//! Throws, as the original does, when a table function names a view instead of a table
+void CheckNotView(const DLCatalogState &catalog, const DLSchemaState *schema, const std::string &name);
+
 struct DLSnapshot {
 	int64_t id = -1;
 	int64_t schema_version = 0;
@@ -414,11 +423,16 @@ public:
 	DLCatalogState &GetCatalogAt(Context &context, int64_t snapshot);
 	//! The snapshot an AT clause names
 	int64_t ResolveAtClause(Context &context, const AtClause &at_clause);
+	//! The snapshot at a version or a time, as the original resolves AT clauses and change feed bounds: the
+	//! newest at or before a time, or the oldest at or after it for a lower bound
+	int64_t ResolveSnapshot(Context &context, const std::string &unit, const Value &value, bool lower_bound);
 	//! The files of a table as the transaction sees them
 	std::vector<DLFile> GetFiles(Context &context, DLTableState &table);
 	//! The schema entry of a schema state
 	DuckLakeSchema &GetSchemaEntry(const std::shared_ptr<DLSchemaState> &schema, int64_t snapshot);
 	void CheckWritable(const char *operation);
+	//! Removes the data and delete files the transaction wrote for a table and did not commit
+	void RemoveUncommittedFiles(Context &context, DLTableState &table);
 
 	DuckLakeDatabase &database;
 	bool read_only;
@@ -447,6 +461,7 @@ private:
 	std::map<int64_t, std::vector<std::pair<std::vector<std::string>, int64_t>>>
 	LoadNameMaps(Context &context, const std::set<int64_t> &mapping_ids);
 	bool HasChanges() const;
+	void RemoveAllUncommittedFiles(Context &context);
 	//! Whether the transaction only appends files to tables, so it can retry on a
 	//! newer snapshot
 	bool IsAppendOnly() const;
@@ -555,6 +570,8 @@ std::string RenamedColumnPrefix();
 std::map<int64_t, std::string> LeafColumnPaths(const std::vector<DLColumn> &columns);
 //! Creates a directory and its parents
 void CreateDirectories(Context &context, const std::string &path);
+//! Removes a file the transaction wrote, if it exists; an inlined buffer is left alone
+void RemoveWrittenFile(Context &context, const std::string &path);
 
 //! The field id of a column, as the FIELD_IDS option of a parquet write
 //! takes it
@@ -677,6 +694,12 @@ std::string CreateInlinedTableSQL(const DLTableState &table, const std::string &
 std::string FilePathSQL(const std::string &data_path, const std::string &file);
 std::string CatalogArgument(TableFunction::BindReplaceInput &input);
 std::optional<std::string> NamedArgument(TableFunction::BindReplaceInput &input, const std::string &name);
+//! The default text of a VARCHAR named parameter without one
+constexpr const char *UNSET_ARGUMENT = "\x01ducklake_unset";
+//! Whether a named argument holds the default of a parameter without one, i.e. the call omitted it
+bool IsUnsetArgument(const Value &value);
+//! Throws, as the original does, when a named argument is an explicit NULL
+void CheckNamedNotNull(const std::string &name, const Value &value);
 //! The rows of ducklake_snapshots() for the snapshots of a relation
 std::string SnapshotsSQL(const std::string &snapshots);
 //! Registers a function that is replaced by a query when it is bound. Named

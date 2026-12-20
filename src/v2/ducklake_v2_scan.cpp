@@ -575,6 +575,17 @@ void CreateDirectories(Context &context, const std::string &path) {
 	}
 }
 
+void RemoveWrittenFile(Context &context, const std::string &path) {
+	if (path.empty() || IsInlinedPath(path)) {
+		return;
+	}
+	try {
+		context.GetFileSystem().Remove(path);
+	} catch (...) {
+		// a file that cannot be removed is left behind, as the original leaves it
+	}
+}
+
 std::optional<std::string> GetTableOption(DuckLakeTransaction &transaction, Context &context, const std::string &key,
                                           int64_t schema_id, int64_t table_id,
                                           const std::map<std::string, std::optional<std::string>> *pending) {
@@ -850,12 +861,39 @@ idx_t WriteDeletes(DuckLakeTransaction &transaction, Context &context, DLTableSt
 		}
 		DLNewDelete delete_file;
 		auto &data_file = file->second;
+		// a delete file this transaction wrote before, which the new one replaces
+		std::string replaced_delete;
+		{
+			std::lock_guard<std::mutex> guard(transaction.lock);
+			auto previous = state.new_deletes.find(entry.first);
+			if (previous != state.new_deletes.end()) {
+				replaced_delete = previous->second.path;
+			}
+		}
+		if (data_file.id < 0 &&
+		    static_cast<int64_t>(entry.second.size()) + data_file.delete_count >= data_file.record_count) {
+			// every row of a file the transaction wrote is deleted: the file and its delete file go away
+			row_count += entry.second.size();
+			RemoveWrittenFile(context, data_file.path);
+			RemoveWrittenFile(context, replaced_delete);
+			std::lock_guard<std::mutex> guard(transaction.lock);
+			state.new_deletes.erase(entry.first);
+			for (auto it = state.new_files.begin(); it != state.new_files.end(); ++it) {
+				if (it->path == entry.first) {
+					state.new_files.erase(it);
+					break;
+				}
+			}
+			state.deleted_from = true;
+			continue;
+		}
 		if (data_file.id >= 0 &&
 		    static_cast<int64_t>(entry.second.size()) + data_file.delete_count >= data_file.record_count) {
 			// every row of the file is deleted: the commit ends the file instead of
 			// writing a delete file
 			delete_file.delete_count = data_file.record_count;
 			row_count += entry.second.size();
+			RemoveWrittenFile(context, replaced_delete);
 			std::lock_guard<std::mutex> guard(transaction.lock);
 			state.new_deletes[entry.first] = delete_file;
 			state.deleted_from = true;
@@ -872,6 +910,7 @@ idx_t WriteDeletes(DuckLakeTransaction &transaction, Context &context, DLTableSt
 		delete_file.file_size = GetInt(rows[0][2], 0);
 		delete_file.footer_size = GetInt(rows[0][3], 0);
 		row_count += entry.second.size();
+		RemoveWrittenFile(context, replaced_delete);
 		std::lock_guard<std::mutex> guard(transaction.lock);
 		state.new_deletes[entry.first] = delete_file;
 		state.deleted_from = true;

@@ -400,7 +400,7 @@ std::string BufferProjection(const DLFile &file, const std::vector<DLColumn> &co
 		}
 		if (expression.empty()) {
 			// a column added after the rows were inlined
-			expression = "CAST(" + (column.initial_default ? "(" + *column.initial_default + ")" : std::string("NULL")) +
+			expression = "CAST(" + (column.initial_default ? SQLString(*column.initial_default) : std::string("NULL")) +
 			             " AS " + column.DuckDBType() + ")";
 		}
 		result += (result.empty() ? "" : ", ") + expression + " AS " + SQLIdentifier(column.name);

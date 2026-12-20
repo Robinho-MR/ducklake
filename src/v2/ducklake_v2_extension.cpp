@@ -19,9 +19,65 @@ std::string FilePathSQL(const std::string &data_path, const std::string &file) {
 std::string CatalogArgument(TableFunction::BindReplaceInput &input) {
 	auto value = input.GetConstantArgument(0);
 	if (value.IsNull()) {
-		throw InvalidInputException("The DuckLake catalog name cannot be NULL");
+		throw BinderException("Catalog cannot be NULL");
 	}
 	return value.ToText();
+}
+
+//! The default of a named parameter without one, telling an omitted argument from an explicit NULL
+static std::optional<std::string> UnsetDefault(const std::string &type) {
+	if (type == "VARCHAR") {
+		return std::string(UNSET_ARGUMENT);
+	}
+	if (type == "BIGINT" || type == "INTEGER") {
+		return std::string("-9223372036854775808");
+	}
+	if (type == "DOUBLE") {
+		return std::string("-inf");
+	}
+	if (type == "TIMESTAMP" || type == "TIMESTAMPTZ") {
+		return std::string("-infinity");
+	}
+	return std::nullopt;
+}
+
+bool IsUnsetArgument(const Value &value) {
+	if (value.IsNull()) {
+		return false;
+	}
+	auto text = value.ToText();
+	return text == UNSET_ARGUMENT || text == "-9223372036854775808" || text == "-inf" || text == "-infinity";
+}
+
+void CheckNamedNotNull(const std::string &name, const Value &value) {
+	if (!value.IsNull()) {
+		return;
+	}
+	auto type = value.GetLogicalType().GetTypeId();
+	std::string type_name = "value";
+	switch (type) {
+	case LogicalTypeId::VARCHAR:
+		type_name = "string";
+		break;
+	case LogicalTypeId::BOOLEAN:
+		type_name = "boolean";
+		break;
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::UBIGINT:
+		type_name = "integer";
+		break;
+	case LogicalTypeId::DOUBLE:
+		type_name = "double";
+		break;
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		type_name = "timestamp";
+		break;
+	default:
+		return;
+	}
+	throw BinderException("The " + name + " option must be a non-null " + type_name + ".");
 }
 
 std::optional<std::string> NamedArgument(TableFunction::BindReplaceInput &input, const std::string &name) {
@@ -30,7 +86,11 @@ std::optional<std::string> NamedArgument(TableFunction::BindReplaceInput &input,
 		return std::nullopt;
 	}
 	auto value = input.TryGetConstantArgument(*index);
-	if (!value || value->IsNull()) {
+	if (!value) {
+		return std::nullopt;
+	}
+	CheckNamedNotNull(name, *value);
+	if (IsUnsetArgument(*value)) {
 		return std::nullopt;
 	}
 	return value->ToText();
@@ -96,16 +156,34 @@ void ListFilesBindReplace(TableFunction::BindReplaceInput &input) {
 	auto &database = DuckLakeDatabase::Find(input.GetContext(), CatalogArgument(input));
 	auto table = input.GetConstantArgument(1);
 	if (table.IsNull()) {
-		throw InvalidInputException("The table name cannot be NULL");
+		throw BinderException("Table cannot be NULL");
 	}
 	auto schema = NamedArgument(input, "schema").value_or("main");
 	std::string snapshot = "(SELECT max(snapshot_id) FROM {METADATA_CATALOG}.ducklake_snapshot)";
-	if (auto version = NamedArgument(input, "snapshot_version")) {
+	auto snapshot_version = NamedArgument(input, "snapshot_version");
+	auto snapshot_time = NamedArgument(input, "snapshot_time");
+	if (snapshot_version && snapshot_time) {
+		throw InvalidInputException("Either snapshot_version OR snapshot_time must be specified - not both");
+	}
+	if (auto version = snapshot_version) {
 		snapshot = std::to_string(std::stoll(*version));
-	} else if (auto time = NamedArgument(input, "snapshot_time")) {
+	} else if (auto time = snapshot_time) {
 		snapshot = "(SELECT max(snapshot_id) FROM "
 		           "{METADATA_CATALOG}.ducklake_snapshot WHERE snapshot_time <= " +
 		           SQLString(*time) + "::TIMESTAMPTZ)";
+	}
+	if (!snapshot_version && !snapshot_time) {
+		auto &context = input.GetContext();
+		auto &catalog = database.GetTransaction(context, true).Cast<DuckLakeTransaction>().GetCatalog(context);
+		auto schema_state = catalog.FindSchema(schema);
+		if (!schema_state) {
+			throw Exception(DUCKDB_V2_ERROR_DATABASE_CATALOG, "Schema with name " + schema + " does not exist!");
+		}
+		if (!catalog.FindTable(*schema_state, table.ToText())) {
+			CheckNotView(catalog, schema_state.get(), table.ToText());
+			throw Exception(DUCKDB_V2_ERROR_DATABASE_CATALOG,
+			                "Table with name " + table.ToText() + " does not exist!");
+		}
 	}
 	auto visible = [&](const std::string &alias) {
 		return " " + snapshot + " >= " + alias + ".begin_snapshot AND (" + snapshot + " < " + alias +
@@ -319,7 +397,11 @@ void SetOptionBindReplace(TableFunction::BindReplaceInput &input) {
 		                    current + " AND s." + current + " AND t.table_name = " + SQLString(*table) +
 		                    " AND s.schema_name = " + SQLString(schema.value_or("main")))));
 		if (rows.empty()) {
-			throw InvalidInputException("Table \"" + *table + "\" not found in DuckLake \"" + database.name + "\"");
+			auto &transaction = database.GetTransaction(context, true).Cast<DuckLakeTransaction>();
+			auto &catalog = transaction.GetCatalog(context);
+			auto schema_state = catalog.FindSchema(schema.value_or("main"));
+			CheckNotView(catalog, schema_state.get(), *table);
+			throw Exception(DUCKDB_V2_ERROR_DATABASE_CATALOG, "Table with name " + *table + " does not exist!");
 		}
 		scope = "'table'";
 		scope_id = std::to_string(GetInt(rows[0][0]));
@@ -379,9 +461,12 @@ void RegisterBindReplace(Extension &extension, Factory &factory, const std::stri
 			auto equals = type_name.find('=');
 			auto type = factory.ParseType(type_name.substr(0, equals));
 			auto default_value = Value::CreateNull(factory, type);
+			auto unset = UnsetDefault(type_name.substr(0, equals));
 			if (equals != std::string::npos) {
 				auto text = type_name.substr(equals + 1);
 				default_value = Value::Create(factory, varchar_t(text)).Cast(factory, type);
+			} else if (unset) {
+				default_value = Value::Create(factory, varchar_t(*unset)).Cast(factory, type);
 			}
 			signature.AddParameter(parameter_name, type, default_value);
 		}
@@ -397,7 +482,7 @@ void RegisterFunctions(Extension &extension, Factory &factory) {
 	RegisterBindReplace(extension, factory, "ducklake_current_snapshot", CurrentSnapshotBindReplace, 1);
 	RegisterBindReplace(extension, factory, "ducklake_table_info", TableInfoBindReplace, 1);
 	RegisterBindReplace(extension, factory, "ducklake_list_files", ListFilesBindReplace, 2,
-	                    {"schema", "snapshot_version", "snapshot_time"});
+	                    {"schema", "snapshot_version BIGINT", "snapshot_time TIMESTAMPTZ"});
 	RegisterBindReplace(extension, factory, "ducklake_last_committed_snapshot", LastCommittedSnapshotBindReplace, 1);
 	RegisterBindReplace(extension, factory, "ducklake_settings", SettingsBindReplace, 1);
 	RegisterBindReplace(extension, factory, "ducklake_options", OptionsBindReplace, 1);
