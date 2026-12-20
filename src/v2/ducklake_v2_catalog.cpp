@@ -231,6 +231,38 @@ static VirtualTableInfo MakeTableInfo(Factory &factory, DuckLakeDatabase &databa
 	return info;
 }
 
+std::optional<idx_t> DuckLakeTable::GetCardinality(CardinalityInput &input) {
+	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
+	// as the original, a table the transaction created or inserted into reports 0
+	if (state->created || !state->new_files.empty()) {
+		return 0;
+	}
+	auto counts = transaction.database.GetRecordCounts(transaction, input.GetContext());
+	auto entry = counts.find(state->id);
+	return entry == counts.end() ? 0 : static_cast<idx_t>(entry->second);
+}
+
+std::map<int64_t, int64_t> DuckLakeDatabase::GetRecordCounts(DuckLakeTransaction &transaction, Context &context) {
+	auto snapshot = transaction.GetSnapshot(context).id;
+	{
+		std::lock_guard<std::mutex> guard(record_counts_lock);
+		if (record_counts_snapshot == snapshot) {
+			return record_counts;
+		}
+	}
+	std::map<int64_t, int64_t> counts;
+	for (auto &row : transaction.Query(context, "SELECT table_id, record_count FROM "
+	                                            "{METADATA_CATALOG}.ducklake_table_stats")) {
+		if (!row[0].IsNull() && !row[1].IsNull()) {
+			counts[GetInt(row[0])] = GetInt(row[1]);
+		}
+	}
+	std::lock_guard<std::mutex> guard(record_counts_lock);
+	record_counts_snapshot = snapshot;
+	record_counts = counts;
+	return counts;
+}
+
 DuckLakeTable::DuckLakeTable(DuckLakeSchema &schema, const VirtualTableInfo &info,
                              std::shared_ptr<DLTableState> state_p)
     : VirtualTableEntry(schema, info), state(std::move(state_p)) {
@@ -655,6 +687,26 @@ void DuckLakeSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) 
 	state.new_files.clear();
 	state.new_deletes.clear();
 	state.dropped = true;
+}
+
+void DuckLakeSchema::AlterView(VirtualViewEntry &view, TableAlterInput &input) {
+	auto &context = input.GetContext();
+	auto &transaction = input.GetTransaction().Cast<DuckLakeTransaction>();
+	transaction.CheckWritable("ALTER VIEW");
+	auto &catalog = transaction.GetCatalog(context);
+	for (auto &state_view : catalog.views) {
+		auto entry = entries.find(state_view.get());
+		if (entry == entries.end() || entry->second.get() != &view) {
+			continue;
+		}
+		if (!state_view->created && !state_view->committed_name) {
+			state_view->committed_name = state_view->name;
+		}
+		state_view->name = std::string(input.GetNewName());
+		Invalidate(state_view.get());
+		return;
+	}
+	throw InvalidInputException("DuckLake view \"" + std::string(view.GetName()) + "\" is not of this transaction");
 }
 
 void DuckLakeSchema::DropView(VirtualViewEntry &view, ViewDropInput &input) {
@@ -2418,6 +2470,20 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 			changes.push_back("dropped_view:" + std::to_string(view->id));
 			sql += "UPDATE {METADATA_CATALOG}.ducklake_view SET end_snapshot = " + snap +
 			       " WHERE view_id = " + std::to_string(view->id) + " AND end_snapshot IS NULL;\n";
+		} else if (!view->created && !view->dropped && view->committed_name && *view->committed_name != view->name) {
+			// like the original, a renamed view keeps its id and gets a new row
+			schema_changed = true;
+			changes.push_back("created_view:" + SQLIdentifier(view->schema->name) + "." + SQLIdentifier(view->name));
+			std::string aliases;
+			for (idx_t i = 0; i < view->aliases.size(); i++) {
+				aliases += (i == 0 ? "" : ",") + view->aliases[i];
+			}
+			sql += "UPDATE {METADATA_CATALOG}.ducklake_view SET end_snapshot = " + snap +
+			       " WHERE view_id = " + std::to_string(view->id) + " AND end_snapshot IS NULL;\n";
+			sql += "INSERT INTO {METADATA_CATALOG}.ducklake_view VALUES (" + std::to_string(view->id) + ", " +
+			       SQLString(view->uuid) + "::UUID, " + snap + ", NULL, " + std::to_string(view->schema->id) + ", " +
+			       SQLString(view->name) + ", 'duckdb', " + SQLString(view->sql) + ", " +
+			       (aliases.empty() ? "NULL" : SQLString(aliases)) + ");\n";
 		}
 		if (view->comment_changed && !view->dropped) {
 			schema_changed = true;

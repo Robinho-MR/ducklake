@@ -303,6 +303,8 @@ struct DLViewState {
 	//! Whether it set the comment of the view itself
 	bool view_comment_changed = false;
 	std::set<std::string> changed_column_comments;
+	//! The name the view was committed under, once the transaction renames it
+	std::optional<std::string> committed_name;
 	bool created = false;
 	bool dropped = false;
 };
@@ -381,6 +383,8 @@ public:
 	DuckLakeTable(DuckLakeSchema &schema, const VirtualTableInfo &info, std::shared_ptr<DLTableState> state);
 
 	void BindScan(ScanBindInput &input) override;
+	//! The record count of the table stats at the snapshot, as the original reports it
+	std::optional<idx_t> GetCardinality(CardinalityInput &input) override;
 	void PlanModification(ModifyPlanInput &input) override;
 	std::unique_ptr<VirtualTableModification> BeginModification(ModifyBeginInput &input) override;
 
@@ -399,6 +403,7 @@ public:
 	void DropView(VirtualViewEntry &view, ViewDropInput &input) override;
 	void PlanCreateTableAs(ModifyPlanInput &input) override;
 	void AlterTable(VirtualTableEntry &table, TableAlterInput &input) override;
+	void AlterView(VirtualViewEntry &view, TableAlterInput &input) override;
 	void SetComment(VirtualCatalogEntry &entry, CommentInput &input) override;
 	VirtualFunctionEntry *FindFunction(FunctionFindInput &input) override;
 	void ListFunctions(FunctionListInput &input) override;
@@ -549,6 +554,11 @@ public:
 	std::map<const DuckLakeTransaction *, std::set<std::string>> written_files;
 	//! The files open transactions wrote or added
 	std::vector<std::string> GetWrittenFiles();
+	//! The record counts of the tables at a snapshot, read once per snapshot for all tables
+	std::map<int64_t, int64_t> GetRecordCounts(DuckLakeTransaction &transaction, Context &context);
+	std::mutex record_counts_lock;
+	int64_t record_counts_snapshot = -1;
+	std::map<int64_t, int64_t> record_counts;
 	//! The DuckLake attached under a name
 	static DuckLakeDatabase &Find(Context &context, const std::string &name);
 
