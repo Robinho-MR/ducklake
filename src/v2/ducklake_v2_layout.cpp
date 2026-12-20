@@ -248,7 +248,7 @@ bool EndsWithWord(const std::string &text, const std::string &word) {
 } // namespace
 
 std::vector<DLPartitionField> ParsePartitionKeys(const std::vector<std::string> &keys,
-                                                 const std::vector<DLColumn> &columns) {
+                                                 const std::vector<DLColumn> &columns, const std::string &version) {
 	std::vector<DLPartitionField> result;
 	for (auto &key_text : keys) {
 		auto key = Trim(key_text);
@@ -307,9 +307,10 @@ std::vector<DLPartitionField> ParsePartitionKeys(const std::vector<std::string> 
 					                              " - only year, month, day, hour, epoch_year, epoch_month, "
 					                              "epoch_day, epoch_hour, and bucket are supported");
 				}
-				if (name.rfind("epoch_", 0) == 0) {
-					throw NotImplementedException(std::string("DuckLake ") + DUCKLAKE_VERSION +
-					                              " does not support the " + name + " partition transform");
+				if (name.rfind("epoch_", 0) == 0 && version == DUCKLAKE_VERSION_1_0) {
+					throw InvalidInputException("DuckLake " + version + " does not support the " + name +
+					                            " partition transform - attach with AUTOMATIC_MIGRATION set to TRUE "
+					                            "to migrate the catalog to a newer version");
 				}
 				std::optional<std::string> column;
 				if (arguments.size() == 1) {
@@ -682,6 +683,17 @@ std::string PartitionKeyExpression(const DLPartitionField &field, const DLColumn
 		return ref;
 	}
 	auto name = TransformName(field.transform);
+	if (name.rfind("epoch_", 0) == 0) {
+		// Iceberg counts the units since 1970 of the UTC instant, with nanoseconds floored to microseconds
+		auto &type = column.type;
+		auto value = ref;
+		if (type == "timestamp_ns" || type == "timestamptz_ns") {
+			value = "make_timestamp((epoch_ns(" + ref + ") - ((epoch_ns(" + ref + ") % 1000 + 1000) % 1000)) // 1000)";
+		} else if (type == "timestamptz") {
+			value = "make_timestamp(epoch_us(" + ref + "))";
+		}
+		return "date_diff('" + name.substr(6) + "', DATE '1970-01-01', " + value + ")";
+	}
 	if (name != "bucket") {
 		return name + "(" + ref + ")";
 	}

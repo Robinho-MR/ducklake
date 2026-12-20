@@ -288,24 +288,51 @@ std::string InlinedTableName(int64_t table_id, int64_t schema_version) {
 	return "ducklake_inlined_data_" + std::to_string(table_id) + "_" + std::to_string(schema_version);
 }
 
-std::string InliningObstacle(const std::vector<DLColumn> &columns) {
+//! Whether a column name is one of the metadata columns of inlined data tables, or of the rewritten files
+static bool IsInlinedColumnName(const std::string &name, bool prefixed) {
+	static const char *const RESERVED[] = {"row_id", "begin_snapshot", "end_snapshot"};
+	auto lower = Lower(name);
+	if (lower == "_ducklake_internal_snapshot_id" || lower == "_ducklake_internal_row_id") {
+		return true;
+	}
+	for (auto reserved : RESERVED) {
+		if (lower == (prefixed ? std::string("_ducklake_") : std::string()) + reserved) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void CheckReservedColumnName(DuckLakeTransaction &transaction, Context &context, const std::string &name,
+                             int64_t schema_id, int64_t table_id) {
+	if (transaction.database.SupportsV1_1()) {
+		if (Lower(name).rfind("_ducklake_", 0) == 0) {
+			throw BinderException("Column name \"" + name +
+			                      "\" is reserved by DuckLake for internal use: column names starting with "
+			                      "\"_ducklake_\" are not allowed.");
+		}
+		return;
+	}
+	if (!IsInlinedColumnName(name, false) ||
+	    GetInliningLimit(transaction, context, std::string(), {}, schema_id, table_id, nullptr, false) == 0) {
+		return;
+	}
+	throw BinderException("Column name \"" + name +
+	                      "\" is reserved by DuckLake for internal use when data inlining is enabled. If you must use "
+	                      "this column name, disable inlining by calling "
+	                      "ducklake_set_option('data_inlining_row_limit', 0).");
+}
+
+std::string InliningObstacle(const std::vector<DLColumn> &columns, bool prefixed) {
 	// the metadata columns of an inlined data table, and those of the database
-	static const char *const RESERVED[] = {"row_id",
-	                                       "begin_snapshot",
-	                                       "end_snapshot",
-	                                       "_ducklake_internal_snapshot_id",
-	                                       "_ducklake_internal_row_id"};
 	static const char *const SYSTEM[] = {"rowid", "oid", "_rowid_"};
 	if (columns.size() + 3 > 2000) {
 		return "it has more columns than an inlined data table can hold";
 	}
 	for (auto &column : columns) {
 		auto name = Lower(column.name);
-		for (auto reserved : RESERVED) {
-			if (name == reserved) {
-				return "column " + SQLIdentifier(column.name) +
-				       " has the name of an internal column of inlined data tables";
-			}
+		if (IsInlinedColumnName(name, prefixed)) {
+			return "column " + SQLIdentifier(column.name) + " has the name of an internal column of inlined data tables";
 		}
 		for (auto system : SYSTEM) {
 			if (name == system) {
@@ -361,7 +388,7 @@ idx_t GetInliningLimit(DuckLakeTransaction &transaction, Context &context, const
 	if (limit <= 0) {
 		return 0;
 	}
-	auto obstacle = InliningObstacle(columns);
+	auto obstacle = InliningObstacle(columns, transaction.database.SupportsV1_1());
 	if (!obstacle.empty()) {
 		if (log_obstacle) {
 			context.Log(LogLevel::LOG_WARNING, "DuckLake writes the rows of table " + SQLIdentifier(table_name) +
@@ -528,15 +555,15 @@ std::vector<DLFile> GetCommittedInlinedFiles(DuckLakeTransaction &transaction, C
 			    [&](const std::string &sql) { return transaction.Query(context, sql); }, table, entry.first,
 			    read_columns);
 			auto snapshot = std::to_string(table.snapshot);
-			std::string filter = " WHERE begin_snapshot <= " + snapshot + " AND (end_snapshot IS NULL OR end_snapshot > " +
-			                     snapshot + ")";
+			std::string filter = " WHERE {INLINED_BEGIN} <= " + snapshot +
+			                     " AND ({INLINED_END} IS NULL OR {INLINED_END} > " + snapshot + ")";
 			auto deleted = table.inlined_deletes.find(name);
 			if (deleted != table.inlined_deletes.end() && !deleted->second.empty()) {
-				filter += " AND row_id NOT IN (" + IdList(deleted->second) + ")";
+				filter += " AND {INLINED_ROW_ID} NOT IN (" + IdList(deleted->second) + ")";
 			}
-			auto query = "SELECT " + projection + "row_id AS " + SQLIdentifier(ROW_ID_COLUMN) + ", begin_snapshot AS " +
-			             SQLIdentifier(SNAPSHOT_ID_COLUMN) + " FROM {METADATA_CATALOG}." + SQLIdentifier(name) + filter +
-			             " ORDER BY row_id";
+			auto query = "SELECT " + projection + "{INLINED_ROW_ID} AS " + SQLIdentifier(ROW_ID_COLUMN) +
+			             ", {INLINED_BEGIN} AS " + SQLIdentifier(SNAPSHOT_ID_COLUMN) + " FROM {METADATA_CATALOG}." +
+			             SQLIdentifier(name) + filter + " ORDER BY {INLINED_ROW_ID}";
 			count = CopyToBuffer(transaction, context, query, path, read_columns,
 			                     InlinedFieldIds(factory, read_columns, true, true));
 		}
@@ -600,7 +627,7 @@ idx_t DeleteInlinedRows(DuckLakeTransaction &transaction, Context &context, DLTa
 std::string CreateInlinedTableSQL(const DLTableState &table, const std::string &schema_version) {
 	auto name = "ducklake_inlined_data_" + std::to_string(table.id) + "_" + schema_version;
 	std::string sql = "CREATE TABLE IF NOT EXISTS {METADATA_CATALOG}." + SQLIdentifier(name) +
-	                  "(row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT";
+	                  "({INLINED_ROW_ID} BIGINT, {INLINED_BEGIN} BIGINT, {INLINED_END} BIGINT";
 	for (auto &column : table.columns) {
 		sql += ", " + SQLIdentifier(column.name) + " " + column.DuckDBType();
 	}

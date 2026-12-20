@@ -65,6 +65,8 @@ std::string ToDuckLakeType(const LogicalType &type) {
 		return "json";
 	}
 	switch (type.GetTypeId()) {
+	case LogicalTypeId::SQLNULL:
+		return "null";
 	case LogicalTypeId::BOOLEAN:
 		return "boolean";
 	case LogicalTypeId::TINYINT:
@@ -136,6 +138,32 @@ std::string ToDuckLakeType(const LogicalType &type) {
 		return "map";
 	default:
 		throw InvalidInputException("Failed to convert DuckDB type to DuckLake - unsupported type " + type.ToText());
+	}
+}
+
+void CheckTypeForVersion(const std::string &version, const LogicalType &type) {
+	switch (type.GetTypeId()) {
+	case LogicalTypeId::SQLNULL:
+		if (version == DUCKLAKE_VERSION_1_0) {
+			throw InvalidInputException("DuckLake " + version +
+			                            " does not support the NULL type - attach with AUTOMATIC_MIGRATION set to "
+			                            "TRUE to migrate the catalog to a newer version");
+		}
+		break;
+	case LogicalTypeId::LIST:
+		CheckTypeForVersion(version, type.GetListChildType());
+		break;
+	case LogicalTypeId::MAP:
+		CheckTypeForVersion(version, type.GetMapKeyType());
+		CheckTypeForVersion(version, type.GetMapValueType());
+		break;
+	case LogicalTypeId::STRUCT:
+		for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
+			CheckTypeForVersion(version, type.GetStructChildType(i));
+		}
+		break;
+	default:
+		break;
 	}
 }
 

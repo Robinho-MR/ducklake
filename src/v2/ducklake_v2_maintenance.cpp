@@ -60,7 +60,7 @@ std::optional<Value> NamedValue(TableFunction::BindReplaceInput &input, const st
 		return std::nullopt;
 	}
 	CheckNamedNotNull(name, *value);
-	if (IsUnsetArgument(*value)) {
+	if (value->IsNull() || IsUnsetArgument(*value)) {
 		return std::nullopt;
 	}
 	return value;
@@ -176,9 +176,9 @@ AND NOT EXISTS (
 			continue;
 		}
 		writer.Execute("DELETE FROM {METADATA_CATALOG}." + name +
-		               " WHERE end_snapshot IS NOT NULL AND NOT EXISTS (SELECT snapshot_id FROM "
-		               "{METADATA_CATALOG}.ducklake_snapshot WHERE snapshot_id >= begin_snapshot AND snapshot_id < "
-		               "end_snapshot)");
+		               " WHERE {INLINED_END} IS NOT NULL AND NOT EXISTS (SELECT snapshot_id FROM "
+		               "{METADATA_CATALOG}.ducklake_snapshot WHERE snapshot_id >= {INLINED_BEGIN} AND snapshot_id < "
+		               "{INLINED_END})");
 	}
 
 	auto data_files =
@@ -694,7 +694,8 @@ void AddCompactedFile(MetadataWriter &writer, CompactionSnapshot &snapshot, cons
 		               "= " +
 		               std::to_string(sources[0]));
 	}
-	writer.Execute("INSERT INTO {METADATA_CATALOG}.ducklake_file_column_stats SELECT " + std::to_string(file_id) +
+	writer.Execute("INSERT INTO {METADATA_CATALOG}.ducklake_file_column_stats (data_file_id, table_id, column_id, column_size_bytes, value_count, null_count, min_value, max_value, contains_nan, extra_stats) SELECT " +
+	               std::to_string(file_id) +
 	               ", " + table_id +
 	               ", column_id, sum(column_size_bytes), sum(value_count), sum(null_count), "
 	               "NULL, NULL, "
@@ -1087,9 +1088,10 @@ std::string InlinedChangesSQL(Context &context, DuckLakeDatabase &database, cons
 			}
 			columns += ", " + stored + "::" + column.DuckDBType() + " AS " + SQLIdentifier(column.name);
 		}
-		auto snapshot = deletions ? "end_snapshot" : "begin_snapshot";
+		auto snapshot = deletions ? database.InlinedEnd() : database.InlinedBegin();
 		result += std::string(result.empty() ? "" : " UNION ALL ") + "SELECT snapshot_id, rowid" + columns +
-		          " FROM (SELECT " + projection + snapshot + " AS snapshot_id, row_id AS rowid FROM " +
+		          " FROM (SELECT " + projection + snapshot + " AS snapshot_id, " + database.InlinedRowId() +
+		          " AS rowid FROM " +
 		          database.Format("{METADATA_CATALOG}." + SQLIdentifier(GetText(inlined[0]))) + " WHERE " +
 		          snapshot + " BETWEEN " + range + ")";
 	}
@@ -1753,16 +1755,17 @@ void FlushInlinedDataBindReplace(TableFunction::BindReplaceInput &input) {
 		for (auto &inlined : inlined_tables) {
 			auto name = SQLIdentifier(GetText(inlined[0]));
 			// rows the calling transaction deletes stay inlined, for its commit to end them
-			std::string live_filter = " WHERE end_snapshot IS NULL";
+			std::string live_filter = " WHERE {INLINED_END} IS NULL";
 			auto deleted = table->inlined_deletes.find(GetText(inlined[0]));
 			if (deleted != table->inlined_deletes.end() && !deleted->second.empty()) {
 				std::string ids;
 				for (auto id : deleted->second) {
 					ids += (ids.empty() ? "" : ", ") + std::to_string(id);
 				}
-				live_filter += " AND row_id NOT IN (" + ids + ")";
+				live_filter += " AND {INLINED_ROW_ID} NOT IN (" + ids + ")";
 			}
-			auto live = writer.Query("SELECT count(*), min(begin_snapshot), max(begin_snapshot), min(row_id) FROM "
+			auto live = writer.Query("SELECT count(*), min({INLINED_BEGIN}), max({INLINED_BEGIN}), min({INLINED_ROW_ID}) "
+			                         "FROM "
 			                         "{METADATA_CATALOG}." +
 			                         name + live_filter);
 			auto count = live.empty() ? 0 : GetInt(live[0][0], 0);
@@ -1797,8 +1800,8 @@ void FlushInlinedDataBindReplace(TableFunction::BindReplaceInput &input) {
 					}
 				}
 			}
-			auto query = "SELECT * FROM (SELECT " + projection + "row_id AS " + SQLIdentifier(ROW_ID_COLUMN) +
-			             ", begin_snapshot AS " + SQLIdentifier(SNAPSHOT_ID_COLUMN) +
+			auto query = "SELECT * FROM (SELECT " + projection + "{INLINED_ROW_ID} AS " + SQLIdentifier(ROW_ID_COLUMN) +
+			             ", {INLINED_BEGIN} AS " + SQLIdentifier(SNAPSHOT_ID_COLUMN) +
 			             (key_names.empty() ? std::string() : key_select) + " FROM {METADATA_CATALOG}." + name +
 			             live_filter + ") ORDER BY " + order;
 			CreateDirectories(context, table->path);

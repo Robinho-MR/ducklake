@@ -80,7 +80,8 @@ void CheckNamedNotNull(const std::string &name, const Value &value) {
 	throw BinderException("The " + name + " option must be a non-null " + type_name + ".");
 }
 
-std::optional<std::string> NamedArgument(TableFunction::BindReplaceInput &input, const std::string &name) {
+std::optional<std::string> NamedArgument(TableFunction::BindReplaceInput &input, const std::string &name,
+                                         bool allow_null) {
 	auto index = input.FindArg(name);
 	if (!index) {
 		return std::nullopt;
@@ -89,8 +90,10 @@ std::optional<std::string> NamedArgument(TableFunction::BindReplaceInput &input,
 	if (!value) {
 		return std::nullopt;
 	}
-	CheckNamedNotNull(name, *value);
-	if (IsUnsetArgument(*value)) {
+	if (!allow_null) {
+		CheckNamedNotNull(name, *value);
+	}
+	if (value->IsNull() || IsUnsetArgument(*value)) {
 		return std::nullopt;
 	}
 	return value->ToText();
@@ -378,8 +381,9 @@ void SetOptionBindReplace(TableFunction::BindReplaceInput &input) {
 	}
 	auto option = Lower(option_value.ToText());
 	auto value = input.GetConstantArgument(2);
-	auto table = NamedArgument(input, "table_name");
-	auto schema = NamedArgument(input, "schema");
+	// the set_option macro passes NULL for an omitted scope
+	auto table = NamedArgument(input, "table_name", true);
+	auto schema = NamedArgument(input, "schema", true);
 	auto conn = context.Connect();
 	auto stored = NormalizeOption(conn, option, value);
 	if ((schema || table) && (option == "expire_older_than" || option == "delete_older_than")) {

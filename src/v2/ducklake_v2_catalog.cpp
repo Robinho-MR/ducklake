@@ -271,6 +271,11 @@ VirtualViewEntry &DuckLakeSchema::GetViewEntry(const std::shared_ptr<DLViewState
 	if (view->comment) {
 		info.SetComment(*view->comment);
 	}
+	for (auto &column : view->column_comments) {
+		if (column.second) {
+			info.SetColumnComment(column.first, *column.second);
+		}
+	}
 	auto result = std::make_unique<VirtualViewEntry>(*this, info);
 	auto &ref = *result;
 	entries[view.get()] = std::move(result);
@@ -406,7 +411,18 @@ static void SetColumnDefault(Context &context, DLColumn &column, std::optional<s
 		throw NotImplementedException(std::string("Default value for ") + name + " type not supported");
 	}
 	auto sql = std::string(*default_sql);
-	if (!IsLiteralSQL(sql)) {
+	std::vector<std::vector<Value>> rows;
+	if (IsLiteralSQL(sql)) {
+		// a literal whose cast fails is an expression, which fails when a row uses it
+		try {
+			auto conn = context.Connect();
+			rows = FetchAll(conn.Execute("SELECT (" + sql + ")::VARCHAR, CAST((" + sql + ") AS " +
+			                             column.DuckDBType() + ")::VARCHAR"));
+		} catch (std::exception &) {
+			rows.clear();
+		}
+	}
+	if (rows.empty()) {
 		if (add_column) {
 			throw NonLiteralAddColumnDefault();
 		}
@@ -414,9 +430,6 @@ static void SetColumnDefault(Context &context, DLColumn &column, std::optional<s
 		column.default_value_type = "expression";
 		return;
 	}
-	auto conn = context.Connect();
-	auto rows = FetchAll(conn.Execute("SELECT (" + sql + ")::VARCHAR, CAST((" + sql + ") AS " + column.DuckDBType() +
-	                                  ")::VARCHAR"));
 	column.default_value_type = "literal";
 	column.default_value.reset();
 	if (!rows[0][0].IsNull()) {
@@ -447,19 +460,39 @@ VirtualFunctionEntry &DuckLakeSchema::CreateMacro(MacroCreateInput &input) {
 		for (idx_t i = 0; i < input.GetParameterCount(o); i++) {
 			DLMacroParameter parameter;
 			parameter.name = std::string(input.GetParameterName(o, i));
+			auto &version = GetDuckLakeDatabase().version;
+			auto unsupported = [&](const std::string &feature) {
+				throw InvalidInputException("DuckLake " + version + " does not support " + feature +
+				                            " - attach with AUTOMATIC_MIGRATION set to TRUE to migrate the catalog to "
+				                            "a newer version");
+			};
+			bool v1_1 = GetDuckLakeDatabase().SupportsV1_1();
 			if (auto parameter_type = input.GetParameterType(o, i)) {
+				CheckTypeForVersion(version, *parameter_type);
 				parameter.type = ToDuckLakeType(*parameter_type);
+				if (!v1_1 && (parameter.type == "struct" || parameter.type == "list" || parameter.type == "map")) {
+					unsupported("nested macro parameter types");
+				}
 			}
 			if (auto default_sql = input.GetParameterDefault(o, i)) {
 				auto sql = std::string(*default_sql);
 				if (Lower(sql) == "null") {
+					if (!v1_1) {
+						unsupported("the NULL type");
+					}
 					parameter.default_value_type = "null";
 				} else if (IsLiteralSQL(sql)) {
 					// a literal is stored as its value and type
 					auto rows = transaction.Query(context, "SELECT (" + sql + ")::VARCHAR, typeof(" + sql + ")");
+					if (!v1_1 && rows[0][0].IsNull()) {
+						unsupported("the NULL type");
+					}
 					parameter.default_value = rows[0][0].IsNull() ? "NULL" : GetText(rows[0][0]);
 					parameter.default_value_type = ToDuckLakeType(context.GetFactory().ParseType(GetText(rows[0][1])));
 				} else {
+					if (!v1_1) {
+						unsupported("macro parameter defaults that are not scalar constants");
+					}
 					parameter.default_value = sql;
 					parameter.default_value_type = "expression";
 				}
@@ -566,12 +599,15 @@ VirtualTableEntry &DuckLakeSchema::CreateTable(TableCreateInput &input) {
 		if (input.GetColumnGenerated(i)) {
 			throw NotImplementedException("DuckLake does not support generated columns");
 		}
+		CheckReservedColumnName(transaction, context, std::string(input.GetColumnName(i)), state->id, -1);
+		CheckTypeForVersion(GetDuckLakeDatabase().version, input.GetColumnType(i));
 		auto column = MakeColumn(std::string(input.GetColumnName(i)), input.GetColumnType(i), table->next_column_id);
 		column.nulls_allowed = !input.IsColumnNotNull(i);
 		SetColumnDefault(context, column, input.GetColumnDefault(i), true, false);
 		table->columns.push_back(std::move(column));
 	}
-	auto partition = ParsePartitionKeys(input.GetKeys(TableClause::PARTITIONED_BY), table->columns);
+	auto partition = ParsePartitionKeys(input.GetKeys(TableClause::PARTITIONED_BY), table->columns,
+	                                    GetDuckLakeDatabase().version);
 	if (!partition.empty()) {
 		table->SetPartition(std::move(partition));
 	}
@@ -646,10 +682,14 @@ void DuckLakeSchema::PlanCreateTableAs(ModifyPlanInput &input) {
 	std::vector<DLColumn> columns;
 	int64_t next_id = 1;
 	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
-		columns.push_back(MakeColumn(std::string(input.GetColumnName(i)), input.GetColumnType(i), next_id));
+		auto name = std::string(input.GetColumnName(i));
+		CheckReservedColumnName(transaction, context, name, state->id, -1);
+		CheckTypeForVersion(GetDuckLakeDatabase().version, input.GetColumnType(i));
+		columns.push_back(MakeColumn(name, input.GetColumnType(i), next_id));
 	}
 	DLWriteLayout layout;
-	layout.partition = ParsePartitionKeys(input.GetKeys(TableClause::PARTITIONED_BY), columns);
+	layout.partition = ParsePartitionKeys(input.GetKeys(TableClause::PARTITIONED_BY), columns,
+	                                      GetDuckLakeDatabase().version);
 	layout.partition_id = PENDING_PARTITION_ID;
 	layout.sort = ParseSortKeys(input.GetKeys(TableClause::SORTED_BY), columns);
 	std::map<std::string, std::optional<std::string>> options;
@@ -814,7 +854,7 @@ void DuckLakeSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input
 		for (auto &key : input.GetKeys()) {
 			keys.emplace_back(key);
 		}
-		auto partition = ParsePartitionKeys(keys, state_table.columns);
+		auto partition = ParsePartitionKeys(keys, state_table.columns, GetDuckLakeDatabase().version);
 		if (partition == state_table.partition) {
 			return;
 		}
@@ -855,6 +895,7 @@ void DuckLakeSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input
 	case Alteration::RENAME_COLUMN: {
 		auto &column = state_table.columns[find_column(input.GetColumnName())];
 		auto new_name = std::string(input.GetNewName());
+		CheckReservedColumnName(transaction, input.GetContext(), new_name, state->id, state_table.id);
 		for (auto &field : state_table.sort) {
 			auto renamed = RenameColumnReferences(field.expression, column.name, new_name);
 			if (renamed != field.expression) {
@@ -869,6 +910,9 @@ void DuckLakeSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input
 		break;
 	}
 	case Alteration::ADD_COLUMN: {
+		CheckReservedColumnName(transaction, input.GetContext(), std::string(input.GetNewName()), state->id,
+		                        state_table.id);
+		CheckTypeForVersion(GetDuckLakeDatabase().version, input.GetColumnType());
 		auto column = MakeColumn(std::string(input.GetNewName()), input.GetColumnType(), state_table.next_column_id);
 		SetColumnDefault(input.GetContext(), column, input.GetColumnDefault(), true, true);
 		state_table.columns.push_back(std::move(column));
@@ -889,6 +933,7 @@ void DuckLakeSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input
 		}
 		auto &column = find_field();
 		auto evolved = column;
+		CheckTypeForVersion(GetDuckLakeDatabase().version, input.GetColumnType());
 		auto conn = input.GetContext().Connect();
 		if (!EvolveColumn(evolved, input.GetColumnType(), state_table.next_column_id, &conn)) {
 			return;
@@ -1009,9 +1054,21 @@ void DuckLakeSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &input)
 			continue;
 		}
 		if (column_name) {
-			throw InvalidInputException("DuckLake 1.0 does not support COMMENT ON COLUMN for views");
+			if (!GetDuckLakeDatabase().SupportsV1_1()) {
+				throw InvalidInputException("DuckLake 1.0 does not support COMMENT ON COLUMN for views");
+			}
+			auto name = std::string(*column_name);
+			for (auto &entry : state_view->column_comments) {
+				if (Lower(entry.first) == Lower(name)) {
+					name = entry.first;
+				}
+			}
+			state_view->column_comments[name] = comment;
+			state_view->changed_column_comments.insert(name);
+		} else {
+			state_view->comment = comment;
+			state_view->view_comment_changed = true;
 		}
-		state_view->comment = comment;
 		state_view->comment_changed = true;
 		Invalidate(state_view.get());
 		return;
@@ -1381,6 +1438,20 @@ void DuckLakeTransaction::LoadCatalog(Context &context, DLCatalogState &state, i
 		auto entry = commented.find(GetInt(row[0]));
 		if (entry != commented.end() && !row[1].IsNull()) {
 			*entry->second = GetText(row[1]);
+		}
+	}
+	if (database.SupportsV1_1()) {
+		std::map<int64_t, DLViewState *> views;
+		for (auto &view : state.views) {
+			views[view->id] = view.get();
+		}
+		for (auto &row : Query(context, "SELECT view_id, column_name, value FROM "
+		                                "{METADATA_CATALOG}.ducklake_view_column_tag WHERE" +
+		                                    filter + "AND key = 'comment' ORDER BY view_id ASC")) {
+			auto view = views.find(GetInt(row[0]));
+			if (view != views.end() && !row[2].IsNull()) {
+				view->second->column_comments[GetText(row[1])] = GetText(row[2]);
+			}
 		}
 	}
 	for (auto &row : Query(context, "SELECT table_id, column_id, value FROM "
@@ -2189,7 +2260,8 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 			schema->id = next_catalog_id++;
 			schema_changed = true;
 			changes.push_back("created_schema:" + SQLIdentifier(schema->name));
-			sql += "INSERT INTO {METADATA_CATALOG}.ducklake_schema VALUES (" + std::to_string(schema->id) + ", " +
+			sql += "INSERT INTO {METADATA_CATALOG}.ducklake_schema (schema_id, schema_uuid, begin_snapshot, end_snapshot, schema_name, path, path_is_relative) VALUES (" +
+			       std::to_string(schema->id) + ", " +
 			       SQLString(GenerateUUID()) + "::UUID, " + snap + ", NULL, " + SQLString(schema->name) + ", " +
 			       SQLString(schema->name + "/") + ", true);\n";
 		} else if (schema->dropped && !schema->created) {
@@ -2223,7 +2295,20 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 			if (!view->created) {
 				changes.push_back("altered_view:" + std::to_string(view->id));
 			}
-			WriteCommentTag(sql, snap, std::to_string(view->id), view->comment);
+			if (view->view_comment_changed) {
+				WriteCommentTag(sql, snap, std::to_string(view->id), view->comment);
+			}
+			for (auto &name : view->changed_column_comments) {
+				auto view_id = std::to_string(view->id);
+				sql += "UPDATE {METADATA_CATALOG}.ducklake_view_column_tag SET end_snapshot = " + snap +
+				       " WHERE view_id = " + view_id + " AND column_name = " + SQLString(name) +
+				       " AND key = 'comment' AND end_snapshot IS NULL;\n";
+				auto &comment = view->column_comments[name];
+				if (comment) {
+					sql += "INSERT INTO {METADATA_CATALOG}.ducklake_view_column_tag VALUES (" + view_id + ", " +
+					       SQLString(name) + ", " + snap + ", NULL, 'comment', " + SQLString(*comment) + ");\n";
+				}
+			}
 		}
 	}
 	for (auto &table : catalog->tables) {
@@ -2490,7 +2575,8 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 						row_id = "COALESCE(" + SQLIdentifier(ROW_ID_COLUMN) + ", " + row_id + ")";
 					}
 					sql += "INSERT INTO {METADATA_CATALOG}." + SQLIdentifier(inlined_target) +
-					       " (row_id, begin_snapshot, end_snapshot" + columns + ") SELECT " + row_id + ", " + snap +
+					       " ({INLINED_ROW_ID}, {INLINED_BEGIN}, {INLINED_END}" + columns + ") SELECT " + row_id +
+					       ", " + snap +
 					       ", NULL, " + values + " FROM read_parquet(" + SQLString(file.path) +
 					       ", file_row_number = true) ORDER BY file_row_number;\n";
 					continue;
@@ -2531,6 +2617,7 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 				for (auto &stats : file.column_statistics) {
 					auto &values = stats.second;
 					sql += "INSERT INTO {METADATA_CATALOG}.ducklake_file_column_stats "
+					       "(data_file_id, table_id, column_id, column_size_bytes, value_count, null_count, min_value, max_value, contains_nan, extra_stats) "
 					       "VALUES (" +
 					       std::to_string(file.id) + ", " + table_id + ", " + std::to_string(stats.first) + ", " +
 					       StatText(values, "column_size_bytes", false) + ", " + StatText(values, "num_values", false) +
@@ -2600,8 +2687,9 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 			for (auto id : entry.second) {
 				ids += (ids.empty() ? "" : ", ") + std::to_string(id);
 			}
-			sql += "UPDATE {METADATA_CATALOG}." + SQLIdentifier(entry.first) + " SET end_snapshot = " + snap +
-			       " WHERE end_snapshot IS NULL AND begin_snapshot < " + snap + " AND row_id IN (" + ids + ");\n";
+			sql += "UPDATE {METADATA_CATALOG}." + SQLIdentifier(entry.first) + " SET {INLINED_END} = " + snap +
+			       " WHERE {INLINED_END} IS NULL AND {INLINED_BEGIN} < " + snap + " AND {INLINED_ROW_ID} IN (" + ids +
+			       ");\n";
 		}
 		if (any) {
 			changes.push_back("inlined_delete:" + std::to_string(table->id));
@@ -2768,6 +2856,164 @@ bool IsMigratableVersion(const std::string &version) {
 	       version == "0.4";
 }
 
+//! The order of the DuckLake versions; -1 for an unknown one
+static int VersionRank(const std::string &version) {
+	static const char *const VERSIONS[] = {"0.1", "0.2", "0.3-dev1", "0.3", "0.4-dev1", "0.4", "1.0", "1.1-dev1", "1.1"};
+	for (int i = 0; i < 9; i++) {
+		if (version == VERSIONS[i]) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+//! A version a DuckLake can be written in, as an option names it
+static std::string WritableVersion(const std::string &version, const std::string &option_name) {
+	auto rank = VersionRank(version);
+	if (rank < 0) {
+		throw InvalidInputException("Unsupported ducklake_version '" + version + "'");
+	}
+	if (version != DUCKLAKE_VERSION_1_0 && version != DUCKLAKE_VERSION) {
+		throw InvalidInputException(option_name + " must be '1.0' or '1.1', got '" + version + "'");
+	}
+	return version;
+}
+
+const char *const V1_1_ADDED_COLUMNS[][3] = {{"ducklake_data_file", "row_group_count", "BIGINT"},
+                                             {"ducklake_delete_file", "row_group_count", "BIGINT"},
+                                             {"ducklake_file_column_stats", "min_is_exact", "BOOLEAN DEFAULT NULL"},
+                                             {"ducklake_file_column_stats", "max_is_exact", "BOOLEAN DEFAULT NULL"},
+                                             {"ducklake_table_column_stats", "min_is_exact", "BOOLEAN DEFAULT NULL"},
+                                             {"ducklake_table_column_stats", "max_is_exact", "BOOLEAN DEFAULT NULL"},
+                                             {"ducklake_schema", "parent_schema_id", "BIGINT"}};
+
+const char *const V1_1_VIEW_COLUMN_TAG =
+    "CREATE TABLE {IF_NOT_EXISTS} {METADATA_CATALOG}.ducklake_view_column_tag(view_id BIGINT, column_name VARCHAR, "
+    "begin_snapshot BIGINT, end_snapshot BIGINT, key VARCHAR, value VARCHAR);\n";
+
+const char *const MIGRATE_INLINED_SCHEMA_VERSIONS = R"(
+INSERT INTO {METADATA_CATALOG}.ducklake_schema_versions (begin_snapshot, schema_version, table_id)
+SELECT DISTINCT commits.snapshot_id, idt.schema_version, idt.table_id
+FROM (
+	SELECT snapshot_id, schema_version, LAG(snapshot_id) OVER (ORDER BY snapshot_id) AS previous_snapshot_id,
+		LAG(schema_version) OVER (ORDER BY snapshot_id) AS previous_schema_version
+	FROM {METADATA_CATALOG}.ducklake_snapshot
+) commits
+JOIN {METADATA_CATALOG}.ducklake_inlined_data_tables idt
+	ON idt.schema_version > commits.previous_schema_version AND idt.schema_version <= commits.schema_version
+WHERE commits.previous_snapshot_id = commits.snapshot_id - 1
+AND commits.previous_schema_version < commits.schema_version
+AND NOT EXISTS (
+	SELECT 1 FROM {METADATA_CATALOG}.ducklake_schema_versions sv
+	WHERE sv.table_id = idt.table_id AND sv.schema_version = idt.schema_version
+) AND (
+	SELECT COUNT(*) FROM {METADATA_CATALOG}.ducklake_schema_versions sv
+	WHERE sv.table_id = idt.table_id AND sv.begin_snapshot <= commits.snapshot_id
+) > 1;
+)";
+
+const char *const MIGRATE_RENAMED_FIELD_DEFAULTS = R"(
+UPDATE {METADATA_CATALOG}.ducklake_column AS renamed
+SET initial_default = original.initial_default, default_value = original.default_value,
+	default_value_type = original.default_value_type, default_value_dialect = original.default_value_dialect
+FROM {METADATA_CATALOG}.ducklake_column AS original
+WHERE renamed.parent_column IS NOT NULL AND renamed.initial_default IS NULL
+AND original.table_id = renamed.table_id AND original.column_id = renamed.column_id
+AND original.initial_default IS NOT NULL AND original.begin_snapshot < renamed.begin_snapshot
+AND NOT EXISTS (
+	SELECT 1 FROM {METADATA_CATALOG}.ducklake_column later
+	WHERE later.table_id = original.table_id AND later.column_id = original.column_id
+	AND later.initial_default IS NOT NULL AND later.begin_snapshot > original.begin_snapshot
+	AND later.begin_snapshot < renamed.begin_snapshot
+);
+)";
+
+void DuckLakeDatabase::MigrateInlinedColumnNames(Connection &conn) {
+	auto tables = FetchAll(conn.Execute(Format(
+	    "SELECT idt.table_name, tbl.table_name FROM {METADATA_CATALOG}.ducklake_inlined_data_tables idt LEFT JOIN "
+	    "{METADATA_CATALOG}.ducklake_table tbl ON idt.table_id = tbl.table_id AND tbl.end_snapshot IS NULL")));
+	static const char *const OLD_NAMES[] = {"row_id", "begin_snapshot", "end_snapshot"};
+	static const char *const NEW_NAMES[] = {"_ducklake_row_id", "_ducklake_begin_snapshot", "_ducklake_end_snapshot"};
+	std::string query;
+	for (auto &row : tables) {
+		auto table_name = GetText(row[0]);
+		auto user_table_name = row[1].IsNull() ? table_name : GetText(row[1]);
+		std::vector<std::string> names;
+		try {
+			auto probe = conn.Execute(Format("SELECT * FROM {METADATA_CATALOG}." + SQLIdentifier(table_name) +
+			                                 " LIMIT 0"));
+			auto schema = probe.GetSchema();
+			for (idx_t i = 0; i < schema.GetFieldCount(); i++) {
+				names.push_back(std::string(schema.GetFieldName(i)));
+			}
+			probe.Drain();
+		} catch (std::exception &ex) {
+			throw InvalidInputException("Failed to read inlined-data table \"" + table_name +
+			                            "\" while migrating to v1.1: " + std::string(ex.what()));
+		}
+		std::set<std::string> user_columns;
+		for (idx_t i = 3; i < names.size(); i++) {
+			user_columns.insert(Lower(names[i]));
+		}
+		bool unexpected_layout = names.size() < 3;
+		for (idx_t i = 0; i < 3 && !unexpected_layout; i++) {
+			auto name = Lower(names[i]);
+			if (name == NEW_NAMES[i]) {
+				continue;
+			}
+			if (name != OLD_NAMES[i]) {
+				unexpected_layout = true;
+				break;
+			}
+			if (user_columns.count(NEW_NAMES[i])) {
+				throw InvalidInputException(
+				    "Failed to rename inlined-data metadata columns while migrating to v1.1: table \"" +
+				    user_table_name + "\" has a column \"" + NEW_NAMES[i] +
+				    "\" colliding with the renamed metadata column. Rename the column and call "
+				    "ducklake_flush_inlined_data() before migrating");
+			}
+			query += "ALTER TABLE {METADATA_CATALOG}." + SQLIdentifier(table_name) + " RENAME COLUMN " + OLD_NAMES[i] +
+			         " TO " + NEW_NAMES[i] + ";\n";
+		}
+		if (unexpected_layout) {
+			throw InvalidInputException("Failed to rename inlined-data metadata columns of \"" + table_name +
+			                            "\" while migrating to v1.1: the table has an unexpected column layout");
+		}
+	}
+	if (!query.empty()) {
+		try {
+			ExecuteAll(conn, Format(query));
+		} catch (std::exception &ex) {
+			throw InvalidInputException("Failed to rename inlined-data metadata columns while migrating to v1.1: " +
+			                            std::string(ex.what()));
+		}
+	}
+}
+
+void DuckLakeDatabase::MigrateV10(Connection &conn, bool from_dev1) {
+	auto run = [&](const std::string &sql, const std::string &what) {
+		try {
+			ExecuteAll(conn, Format(sql));
+		} catch (std::exception &ex) {
+			throw InvalidInputException(what + std::string(ex.what()));
+		}
+	};
+	MigrateInlinedColumnNames(conn);
+	run(MIGRATE_INLINED_SCHEMA_VERSIONS,
+	    "Failed to add the schema versions of inlined-data tables while migrating to v1.1: ");
+	run(MIGRATE_RENAMED_FIELD_DEFAULTS, "Failed to restore the defaults of renamed struct fields while migrating to "
+	                                    "v1.1: ");
+	std::string sql;
+	for (auto &added : V1_1_ADDED_COLUMNS) {
+		sql += std::string("ALTER TABLE {METADATA_CATALOG}.") + added[0] + " ADD COLUMN {IF_NOT_EXISTS} " + added[1] +
+		       " " + added[2] + ";\n";
+	}
+	sql += V1_1_VIEW_COLUMN_TAG;
+	sql += "UPDATE {METADATA_CATALOG}.ducklake_metadata SET value = '1.1' WHERE key = 'version';\n";
+	run(MigrationSQL(sql, from_dev1), std::string("Failed to migrate DuckLake from v") +
+	                                      (from_dev1 ? "1.1-dev1" : "1.0") + " to v1.1:");
+}
+
 void DuckLakeDatabase::MigrateToCurrentVersion(Connection &conn, std::string version) {
 	auto run = [&](const std::string &sql, const std::string &from, const std::string &to) {
 		try {
@@ -2834,18 +3080,18 @@ void DuckLakeDatabase::Initialize(Connection &conn, VirtualCatalog::AttachInput 
 			throw NotImplementedException("DuckLake on the stable C++ API does not support encryption yet");
 		}
 	}
+	// the version a new DuckLake gets, or an existing one is migrated to
+	std::optional<std::string> requested_version;
 	if (auto version = GetTextOption(input, "ducklake_version")) {
-		static const char *const OLDER_VERSIONS[] = {"0.1", "0.2", "0.3-dev1", "0.3", "0.4-dev1", "0.4", "1.1-dev1"};
-		for (auto older : OLDER_VERSIONS) {
-			if (*version == older) {
-				throw InvalidInputException("ducklake_version must be '1.0' or '1.1', got '" + *version + "'");
-			}
-		}
-		if (*version != DUCKLAKE_VERSION) {
-			throw InvalidInputException("Unsupported ducklake_version \"" + *version + "\": this DuckLake writes " +
-			                            DUCKLAKE_VERSION + " only");
+		requested_version = WritableVersion(*version, "ducklake_version");
+	} else {
+		auto setting = input.GetContext().GetConfig().TryGetOption("ducklake_default_version");
+		if (setting && !setting->value.IsNull()) {
+			requested_version = WritableVersion(setting->value.ToText(), "ducklake_default_version");
 		}
 	}
+	auto automatic_migration = GetTextOption(input, "automatic_migration");
+	bool migrate = automatic_migration && Lower(*automatic_migration) == "true";
 	auto meta_type = GetTextOption(input, "meta_type");
 	// the other options named meta_<option> are options of the metadata database
 	std::vector<std::string> metadata_options;
@@ -2862,6 +3108,15 @@ void DuckLakeDatabase::Initialize(Connection &conn, VirtualCatalog::AttachInput 
 	auto attached = FetchAll(
 	    conn.Execute("SELECT count(*) FROM duckdb_databases() WHERE database_name = " + SQLString(metadata_catalog)));
 	bool is_attached = GetInt(attached[0][0]) > 0;
+	if (is_attached && !input.GetOption("metadata_catalog")) {
+		// the metadata database of a DuckLake that ATTACH OR REPLACE replaces
+		auto attached_path = FetchAll(conn.Execute("SELECT path FROM duckdb_databases() WHERE database_name = " +
+		                                           SQLString(metadata_catalog)));
+		if (!attached_path.empty() && !attached_path[0][0].IsNull() && GetText(attached_path[0][0]) != path) {
+			conn.Execute("DETACH DATABASE " + SQLIdentifier(metadata_catalog)).Drain();
+			is_attached = false;
+		}
+	}
 	if (!is_attached && !input.GetOption("metadata_catalog")) {
 		// a DuckLake attached before (and detached since) left its metadata
 		// database attached: use it again
@@ -2908,6 +3163,7 @@ void DuckLakeDatabase::Initialize(Connection &conn, VirtualCatalog::AttachInput 
 			                            "\" does not exist - and creating a new DuckLake is explicitly disabled");
 		}
 		data_path = DirectoryPath(given_data_path.value_or(path + ".files"));
+		version = requested_version.value_or(DUCKLAKE_VERSION);
 		std::string sql = "BEGIN TRANSACTION;\n";
 		if (!metadata_schema.empty()) {
 			sql += "CREATE SCHEMA IF NOT EXISTS {METADATA_CATALOG};\n";
@@ -2944,11 +3200,19 @@ CREATE TABLE {METADATA_CATALOG}.ducklake_sort_expression(sort_id BIGINT, table_i
 INSERT INTO {METADATA_CATALOG}.ducklake_snapshot VALUES (0, NOW(), 0, 1, 0);
 INSERT INTO {METADATA_CATALOG}.ducklake_snapshot_changes VALUES (0, 'created_schema:"main"', NULL, NULL, NULL);
 )";
+		if (SupportsV1_1()) {
+			for (auto &added : V1_1_ADDED_COLUMNS) {
+				sql += std::string("ALTER TABLE {METADATA_CATALOG}.") + added[0] + " ADD COLUMN " + added[1] + " " +
+				       added[2] + ";\n";
+			}
+			sql += MigrationSQL(V1_1_VIEW_COLUMN_TAG, false);
+		}
 		sql += "INSERT INTO {METADATA_CATALOG}.ducklake_metadata (key, value) "
 		       "VALUES ('version', '" +
-		       std::string(DUCKLAKE_VERSION) + "'), ('created_by', 'DuckDB (stable C++ API)'), ('data_path', " +
+		       version + "'), ('created_by', 'DuckDB (stable C++ API)'), ('data_path', " +
 		       SQLString(data_path) + "), ('encrypted', 'false');\n";
-		sql += "INSERT INTO {METADATA_CATALOG}.ducklake_schema VALUES (0, " + SQLString(GenerateUUID()) +
+		sql += "INSERT INTO {METADATA_CATALOG}.ducklake_schema (schema_id, schema_uuid, begin_snapshot, end_snapshot, schema_name, path, path_is_relative) VALUES (0, " +
+		       SQLString(GenerateUUID()) +
 		       "::UUID, 0, NULL, 'main', 'main/', true);\nCOMMIT;\n";
 		try {
 			ExecuteAll(conn, Format(sql));
@@ -2965,22 +3229,46 @@ INSERT INTO {METADATA_CATALOG}.ducklake_snapshot_changes VALUES (0, 'created_sch
 		for (auto &row : rows) {
 			auto key = GetText(row[0]);
 			if (key == "version") {
-				auto version = GetText(row[1]);
-				if (version != DUCKLAKE_VERSION && IsMigratableVersion(version)) {
-					auto migrate = GetTextOption(input, "automatic_migration");
-					if (!migrate || Lower(*migrate) != "true") {
-						throw InvalidInputException("DuckLake catalog version mismatch: catalog version is " + version +
-						                            ", but the extension requires version " + DUCKLAKE_VERSION +
-						                            ". To automatically migrate, set AUTOMATIC_MIGRATION to TRUE "
-						                            "when attaching.");
-					}
-					MigrateToCurrentVersion(conn, version);
-					version = DUCKLAKE_VERSION;
+				auto catalog_version = GetText(row[1]);
+				auto catalog_rank = VersionRank(catalog_version);
+				if (catalog_rank < 0) {
+					throw InvalidInputException("Unsupported ducklake_version '" + catalog_version + "'");
 				}
-				if (version != DUCKLAKE_VERSION) {
-					throw NotImplementedException("This DuckLake has version " + version + ", this DuckLake reads " +
-					                              DUCKLAKE_VERSION + " only");
+				// like the original: a pinned version, else the latest when migrating, else the catalog's own
+				std::string target;
+				if (requested_version) {
+					target = *requested_version;
+				} else if (migrate) {
+					target = DUCKLAKE_VERSION;
+				} else if (catalog_version == DUCKLAKE_VERSION_1_0 || catalog_version == DUCKLAKE_VERSION) {
+					target = catalog_version;
+				} else {
+					throw InvalidInputException("DuckLake catalog version mismatch: catalog version is " +
+					                            catalog_version + ", but the extension requires version " +
+					                            DUCKLAKE_VERSION +
+					                            ". To automatically migrate, set AUTOMATIC_MIGRATION to TRUE when "
+					                            "attaching.");
 				}
+				if (catalog_rank > VersionRank(target)) {
+					throw InvalidInputException("DuckLake catalog version is '" + catalog_version +
+					                            "', which is newer than the requested version '" + target +
+					                            "'. Cannot downgrade a DuckLake catalog.");
+				}
+				if (catalog_rank < VersionRank(target) && !migrate) {
+					throw InvalidInputException("DuckLake catalog version mismatch: catalog version is " +
+					                            catalog_version + ", but the extension requires version " + target +
+					                            ". To automatically migrate, set AUTOMATIC_MIGRATION to TRUE when "
+					                            "attaching.");
+				}
+				if (catalog_rank < VersionRank(DUCKLAKE_VERSION_1_0)) {
+					MigrateToCurrentVersion(conn, catalog_version);
+					catalog_version = DUCKLAKE_VERSION_1_0;
+				}
+				if (VersionRank(catalog_version) < VersionRank(target)) {
+					MigrateV10(conn, catalog_version == "1.1-dev1");
+					catalog_version = DUCKLAKE_VERSION;
+				}
+				version = catalog_version;
 			} else if (key == "data_path") {
 				data_path = DirectoryPath(GetText(row[1]));
 			}
@@ -3035,6 +3323,11 @@ std::string DuckLakeDatabase::Format(const std::string &sql) const {
 		}
 		result += sql.substr(start, pos - start) + replacement;
 		start = pos + KEY.size();
+	}
+	if (result.find("{INLINED_") != std::string::npos) {
+		result = ReplaceText(result, "{INLINED_ROW_ID}", InlinedRowId());
+		result = ReplaceText(result, "{INLINED_BEGIN}", InlinedBegin());
+		result = ReplaceText(result, "{INLINED_END}", InlinedEnd());
 	}
 	return result;
 }

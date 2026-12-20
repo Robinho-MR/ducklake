@@ -28,8 +28,9 @@ using namespace duckdb::cxx;
 //! The name of the database type, as ATTACH 'ducklake:...' and ATTACH ... (TYPE
 //! ducklake) resolve it
 constexpr const char *DUCKLAKE_TYPE = "ducklake";
-//! The DuckLake format version this implementation reads and writes
-constexpr const char *DUCKLAKE_VERSION = "1.0";
+//! The DuckLake format version a new DuckLake gets; 1.0 is still read and written
+constexpr const char *DUCKLAKE_VERSION = "1.1";
+constexpr const char *DUCKLAKE_VERSION_1_0 = "1.0";
 
 //===--------------------------------------------------------------------===//
 // Utilities
@@ -275,7 +276,13 @@ struct DLViewState {
 	std::string sql;
 	std::vector<std::string> aliases;
 	std::optional<std::string> comment;
+	//! The comments of the columns, by the names the query of the view gives them
+	std::map<std::string, std::optional<std::string>> column_comments;
+	//! Whether the transaction set a comment of the view or of one of its columns
 	bool comment_changed = false;
+	//! Whether it set the comment of the view itself
+	bool view_comment_changed = false;
+	std::set<std::string> changed_column_comments;
 	bool created = false;
 	bool dropped = false;
 };
@@ -511,7 +518,23 @@ public:
 	std::string metadata_catalog;
 	std::string metadata_schema;
 	std::string data_path;
+	//! The DuckLake format version of the catalog: "1.0" or "1.1"
+	std::string version = DUCKLAKE_VERSION;
 	bool read_only = false;
+
+	bool SupportsV1_1() const {
+		return version != DUCKLAKE_VERSION_1_0;
+	}
+	//! The metadata columns of inlined data tables, prefixed from 1.1 on
+	std::string InlinedRowId() const {
+		return SupportsV1_1() ? "_ducklake_row_id" : "row_id";
+	}
+	std::string InlinedBegin() const {
+		return SupportsV1_1() ? "_ducklake_begin_snapshot" : "begin_snapshot";
+	}
+	std::string InlinedEnd() const {
+		return SupportsV1_1() ? "_ducklake_end_snapshot" : "end_snapshot";
+	}
 	//! Whether the attach attached the metadata database, which a detach then
 	//! detaches
 	bool owns_metadata_catalog = false;
@@ -527,6 +550,9 @@ private:
 	void Initialize(Connection &conn, VirtualCatalog::AttachInput &input);
 	//! Migrates the metadata of an older DuckLake version to this one
 	void MigrateToCurrentVersion(Connection &conn, std::string version);
+	//! Migrates a 1.0 (or 1.1-dev1) catalog to 1.1
+	void MigrateV10(Connection &conn, bool from_dev1);
+	void MigrateInlinedColumnNames(Connection &conn);
 };
 
 //===--------------------------------------------------------------------===//
@@ -581,8 +607,10 @@ Value MakeFieldId(Factory &factory, const DLColumn &column);
 // Partitioning, sorting and table options
 //===--------------------------------------------------------------------===//
 //! The partition keys of PARTITIONED BY, as SQL, against the columns of a table
+//! Fails for a type the DuckLake version cannot store, e.g. NULL before 1.1
+void CheckTypeForVersion(const std::string &version, const LogicalType &type);
 std::vector<DLPartitionField> ParsePartitionKeys(const std::vector<std::string> &keys,
-                                                 const std::vector<DLColumn> &columns);
+                                                 const std::vector<DLColumn> &columns, const std::string &version);
 //! The sort keys of SORTED BY, as SQL (an ORDER BY list entry each)
 std::vector<DLSortField> ParseSortKeys(const std::vector<std::string> &keys, const std::vector<DLColumn> &columns);
 //! The sort expression with its references to a renamed column renamed, as the
@@ -657,7 +685,10 @@ std::string NewInlinedPath(DuckLakeTransaction &transaction, const std::string &
 void RemoveInlinedBuffers(const std::string &key);
 std::string InlinedTableName(int64_t table_id, int64_t schema_version);
 //! Why the rows of a table with these columns cannot be inlined; empty when they can
-std::string InliningObstacle(const std::vector<DLColumn> &columns);
+std::string InliningObstacle(const std::vector<DLColumn> &columns, bool prefixed);
+//! Fails for a column name the metadata columns of inlined data tables reserve
+void CheckReservedColumnName(DuckLakeTransaction &transaction, Context &context, const std::string &name,
+                             int64_t schema_id, int64_t table_id);
 //! The number of rows up to which an insert into a table is inlined; 0 when it is written to files, with a warning
 //! logged when the columns are the reason
 idx_t GetInliningLimit(DuckLakeTransaction &transaction, Context &context, const std::string &table_name,
@@ -693,7 +724,9 @@ std::string CreateInlinedTableSQL(const DLTableState &table, const std::string &
 //! through the paths of the schema `s` and table `t` it belongs to
 std::string FilePathSQL(const std::string &data_path, const std::string &file);
 std::string CatalogArgument(TableFunction::BindReplaceInput &input);
-std::optional<std::string> NamedArgument(TableFunction::BindReplaceInput &input, const std::string &name);
+//! A named argument; nothing when omitted, or when NULL and `allow_null`, which otherwise fails
+std::optional<std::string> NamedArgument(TableFunction::BindReplaceInput &input, const std::string &name,
+                                         bool allow_null = false);
 //! The default text of a VARCHAR named parameter without one
 constexpr const char *UNSET_ARGUMENT = "\x01ducklake_unset";
 //! Whether a named argument holds the default of a parameter without one, i.e. the call omitted it
