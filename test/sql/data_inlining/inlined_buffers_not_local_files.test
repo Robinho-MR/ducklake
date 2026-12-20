@@ -1,0 +1,70 @@
+# name: test/sql/data_inlining/inlined_buffers_not_local_files.test
+# description: The buffers inlined rows are read from do not shadow local files of the same name
+# group: [data_inlining]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{UUID}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS ducklake (DATA_PATH '{DATA_PATH}/inlined_buffers_not_local_files', DATA_INLINING_ROW_LIMIT 10)
+
+statement ok
+CREATE TABLE ducklake.test(i INTEGER);
+
+statement ok
+INSERT INTO ducklake.test VALUES (1), (2);
+
+query I
+SELECT i FROM ducklake.test ORDER BY i
+----
+1
+2
+
+# a local file named like the inlined data table is read from disk
+statement ok
+COPY (SELECT 42 AS i) TO '{TEST_DIR}/ducklake_inlined_data_1_1' (FORMAT parquet)
+
+query I
+SELECT i FROM read_parquet('{TEST_DIR}/ducklake_inlined_data_1_1')
+----
+42
+
+statement ok
+COPY (SELECT 43 AS i) TO '{TEST_DIR}/__ducklake_inlined_transaction_local_data' (FORMAT parquet)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO ducklake.test VALUES (3);
+
+query I
+SELECT i FROM read_parquet('{TEST_DIR}/__ducklake_inlined_transaction_local_data')
+----
+43
+
+query I
+SELECT i FROM ducklake.test ORDER BY i
+----
+1
+2
+3
+
+statement ok
+COMMIT
+
+query I
+SELECT i FROM read_parquet('{TEST_DIR}/ducklake_inlined_data_1_1')
+----
+42
+
+# an unknown buffer is not found
+statement error
+SELECT * FROM read_parquet('ducklake-inlined://unknown/ducklake_inlined_data_1_1')
+----
+No files found

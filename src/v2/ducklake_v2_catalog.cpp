@@ -569,6 +569,11 @@ void DuckLakeSchema::PlanCreateTableAs(ModifyPlanInput &input) {
 	}
 	layout.pending_options = &options;
 	PlanParquetWrite(input, context, transaction, directory, columns, state->id, -1, layout);
+	auto limit = GetInliningLimit(transaction, context, std::string(input.GetTableName()), columns, state->id, -1,
+	                              &options, true);
+	if (limit > 0) {
+		input.SetInlineRowLimit(limit);
+	}
 	transaction.pending_create_table_as_path = directory;
 }
 
@@ -910,10 +915,12 @@ void DuckLakeSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &input)
 // Transactions
 //===--------------------------------------------------------------------===//
 DuckLakeTransaction::DuckLakeTransaction(DuckLakeDatabase &database, bool read_only)
-    : database(database), read_only(read_only) {
+    : database(database), read_only(read_only), inlined_key(GenerateUUID()) {
 }
 
-DuckLakeTransaction::~DuckLakeTransaction() = default;
+DuckLakeTransaction::~DuckLakeTransaction() {
+	RemoveInlinedBuffers(inlined_key);
+}
 
 void DuckLakeTransaction::CheckWritable(const char *operation) {
 	if (read_only || database.read_only) {
@@ -940,6 +947,16 @@ std::vector<std::vector<Value>> DuckLakeTransaction::Query(Context &context, con
 	auto &connection = GetConnection(context);
 	auto statement = connection.ParseSQL(database.Format(sql)).Next();
 	return FetchAll(connection.Execute(statement, params));
+}
+
+std::vector<std::vector<Value>>
+DuckLakeTransaction::QueryWithCollection(Context &context, const std::string &sql, const std::string &name,
+                                         const ColumnDataCollection &collection,
+                                         const std::vector<std::string> &column_names) {
+	auto &connection = GetConnection(context);
+	auto statement = connection.ParseSQL(database.Format(sql)).Next();
+	statement.AddCollection(name, collection, column_names);
+	return FetchAll(connection.Execute(statement));
 }
 
 const DLSnapshot &DuckLakeTransaction::GetSnapshot(Context &context) {
@@ -1391,6 +1408,11 @@ void DuckLakeTransaction::LoadFiles(Context &context, DLTableState &table) {
 			}
 		}
 	}
+	for (auto &row : Query(context, "SELECT schema_version, table_name FROM "
+	                                "{METADATA_CATALOG}.ducklake_inlined_data_tables WHERE table_id = " +
+	                                    std::to_string(table.id))) {
+		table.inlined_tables[GetInt(row[0])] = GetText(row[1]);
+	}
 	table.files_loaded = true;
 }
 
@@ -1398,6 +1420,9 @@ std::vector<DLFile> DuckLakeTransaction::GetFiles(Context &context, DLTableState
 	std::lock_guard<std::mutex> guard(lock);
 	LoadFiles(context, table);
 	std::vector<DLFile> result = table.files;
+	// the committed inlined rows come before the files the transaction wrote, as row ids go
+	auto inlined = GetCommittedInlinedFiles(*this, context, table);
+	result.insert(result.end(), inlined.begin(), inlined.end());
 	result.insert(result.end(), table.new_files.begin(), table.new_files.end());
 	std::vector<DLFile> live;
 	for (auto &file : result) {
@@ -1474,7 +1499,7 @@ bool DuckLakeTransaction::HasChanges() const {
 		}
 		if (table->created || table->dropped || table->altered || table->comment_changed ||
 		    HasColumnCommentChanges(table->columns) || !table->new_files.empty() || !table->new_deletes.empty() ||
-		    table->partition_changed || table->sort_changed || !table->pending_options.empty()) {
+		    !table->inlined_deletes.empty() || table->partition_changed || table->sort_changed || !table->pending_options.empty()) {
 			return true;
 		}
 	}
@@ -1730,12 +1755,19 @@ void DuckLakeTransaction::CheckForConflicts(Context &context, int64_t base_snaps
 			check(id, "dropped_table", "insert into table", "dropped it");
 			check(id, "altered_table", "insert into table", "altered it");
 			check(id, "deleted_from_table", "insert into table", "deleted from it");
+			check(id, "inlined_delete", "insert into table", "deleted from it");
 		}
-		if (!table->new_deletes.empty()) {
+		if (!table->new_deletes.empty() || !table->inlined_deletes.empty()) {
 			check(id, "dropped_table", "delete from table", "dropped it");
 			check(id, "altered_table", "delete from table", "altered it");
 			check(id, "inserted_into_table", "delete from table", "inserted into it");
+			check(id, "inlined_insert", "delete from table", "inserted into it");
 			check(id, "deleted_from_table", "delete from table", "deleted from it");
+			check(id, "inlined_delete", "delete from table", "deleted from it");
+			if (!flushed_tables.count(id)) {
+				// a flush of this transaction keeps the rows it deletes inlined
+				check(id, "flushed_inlined", "delete from table", "compacted it");
+			}
 			check(id, "compacted_table", "delete from table", "compacted it");
 			check(id, "merge_adjacent", "delete from table", "compacted it");
 		}
@@ -1771,7 +1803,8 @@ bool DuckLakeTransaction::IsAppendOnly() const {
 	}
 	for (auto &table : catalog->tables) {
 		if (table->created || table->dropped || table->altered || table->comment_changed ||
-		    HasColumnCommentChanges(table->columns) || !table->new_deletes.empty() || table->partition_changed ||
+		    HasColumnCommentChanges(table->columns) || !table->new_deletes.empty() ||
+		    !table->inlined_deletes.empty() || table->partition_changed ||
 		    table->sort_changed || !table->pending_options.empty()) {
 			return false;
 		}
@@ -1840,6 +1873,36 @@ static void WriteColumns(std::string &sql, int64_t table_id, int64_t snapshot_id
 
 //! Ends the rows of the columns an alter changed or dropped, and adds those of
 //! the columns it changed or added
+//! The leaf column types of a table, by column id
+static void LeafColumnTypes(const std::vector<DLColumn> &columns, std::map<int64_t, std::string> &result) {
+	for (auto &column : columns) {
+		if (column.children.empty()) {
+			result[column.id] = column.type;
+		}
+		LeafColumnTypes(column.children, result);
+	}
+}
+
+//! Clears the table bounds of the columns promoted from FLOAT to DOUBLE: a FLOAT bound does not read back exactly as
+//! DOUBLE
+static std::string PromotedFloatStatsSQL(const std::vector<DLColumn> &before, const std::vector<DLColumn> &after,
+                                         const std::string &table_id) {
+	std::map<int64_t, std::string> old_types;
+	std::map<int64_t, std::string> new_types;
+	LeafColumnTypes(before, old_types);
+	LeafColumnTypes(after, new_types);
+	std::string sql;
+	for (auto &entry : new_types) {
+		auto old_type = old_types.find(entry.first);
+		if (entry.second == "float64" && old_type != old_types.end() && old_type->second == "float32") {
+			sql += "UPDATE {METADATA_CATALOG}.ducklake_table_column_stats SET min_value = NULL, max_value = NULL "
+			       "WHERE table_id = " +
+			       table_id + " AND column_id = " + std::to_string(entry.first) + ";\n";
+		}
+	}
+	return sql;
+}
+
 static void WriteChangedColumns(std::string &sql, int64_t table_id, int64_t snapshot_id,
                                 const std::vector<DLColumn> &before, const std::vector<DLColumn> &after) {
 	std::map<int64_t, std::string> old_rows;
@@ -1864,6 +1927,60 @@ static void WriteChangedColumns(std::string &sql, int64_t table_id, int64_t snap
 			InsertColumnRow(sql, table_id, snapshot_id, row.first, row.second);
 		}
 	}
+}
+
+//! Widens ducklake_table_column_stats by the files a commit adds, as the original does. The first rows of a table
+//! create its rows; a column without one (added after the first rows) or with an unknown bound keeps it unknown.
+static std::string TableColumnStatsSQL(const DLTableState &table, const std::string &table_id, bool first_rows) {
+	std::vector<std::map<int64_t, std::map<std::string, std::string>>> file_stats;
+	std::vector<int64_t> record_counts;
+	for (auto &file : table.new_files) {
+		file_stats.push_back(file.inlined ? InlinedBufferStatistics(file.path)
+		                                  : file.column_statistics);
+		record_counts.push_back(file.record_count);
+	}
+	std::string sql;
+	for (auto &column : table.columns) {
+		if (!column.children.empty()) {
+			continue;
+		}
+		ColumnBound bound;
+		for (idx_t i = 0; i < file_stats.size(); i++) {
+			auto stats = file_stats[i].find(column.id);
+			bound.AddFile(stats == file_stats[i].end() ? nullptr : &stats->second, record_counts[i]);
+		}
+		auto type = column.DuckDBType();
+		bool bounded = bound.state == ColumnBound::State::BOUNDED && IsBoundedType(column.type);
+		auto new_min =
+		    bounded ? "(" + ColumnBound::BoundSQL("list_min", bound.mins, type) + ")" : "CAST(NULL AS " + type + ")";
+		auto new_max =
+		    bounded ? "(" + ColumnBound::BoundSQL("list_max", bound.maxes, type) + ")" : "CAST(NULL AS " + type + ")";
+		auto new_null = !bound.null_known ? std::string("NULL") : bound.null_count > 0 ? "true" : "false";
+		auto where = " WHERE table_id = " + table_id + " AND column_id = " + std::to_string(column.id) + ";\n";
+		if (first_rows) {
+			sql += "DELETE FROM {METADATA_CATALOG}.ducklake_table_column_stats" + where;
+			sql += "INSERT INTO {METADATA_CATALOG}.ducklake_table_column_stats (table_id, column_id, contains_null, "
+			       "min_value, max_value) VALUES (" +
+			       table_id + ", " + std::to_string(column.id) + ", CAST(" + new_null + " AS BOOLEAN), " +
+			       new_min + "::VARCHAR, " + new_max + "::VARCHAR);\n";
+			continue;
+		}
+		std::string set = "contains_null = CASE WHEN contains_null IS NULL OR CAST(" + new_null +
+		                  " AS BOOLEAN) IS NULL THEN NULL ELSE contains_null OR CAST(" + new_null + " AS BOOLEAN) END";
+		if (bound.state == ColumnBound::State::UNKNOWN || (!bounded && bound.state != ColumnBound::State::NO_VALUES)) {
+			set += ", min_value = NULL, max_value = NULL";
+		} else if (bounded) {
+			auto known = "min_value IS NULL OR max_value IS NULL OR TRY_CAST(min_value AS " + type +
+			             ") IS NULL OR TRY_CAST(max_value AS " + type + ") IS NULL OR " + new_min + " IS NULL OR " +
+			             new_max + " IS NULL";
+			set += ", min_value = CASE WHEN " + known + " THEN NULL ELSE least(TRY_CAST(min_value AS " + type + "), " +
+			       new_min + ")::VARCHAR END";
+			set += ", max_value = CASE WHEN " + known + " THEN NULL ELSE greatest(TRY_CAST(max_value AS " + type +
+			       "), " + new_max + ")::VARCHAR END";
+		}
+		sql += "UPDATE {METADATA_CATALOG}.ducklake_table_column_stats SET " + set + where;
+	}
+	return sql;
 }
 
 static std::string StatText(const std::map<std::string, std::string> &stats, const char *name, bool quote) {
@@ -1969,10 +2086,55 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 				WriteColumns(sql, table->id, snapshot_id, table->columns, -1);
 			} else {
 				WriteChangedColumns(sql, table->id, snapshot_id, table->committed_columns, table->columns);
+				sql += PromotedFloatStatsSQL(table->committed_columns, table->columns, table_id);
 			}
 		}
 		if (table->schema_version_changed) {
 			schema_version_tables.push_back(table->id);
+		}
+		// the inlined data table the rows the transaction inlined go to: that of the table's schema version
+		std::string inlined_target;
+		bool has_inlined = false;
+		for (auto &file : table->new_files) {
+			has_inlined = has_inlined || file.inlined;
+		}
+		auto inlined_tables_sql = "SELECT table_name, schema_version FROM "
+		                          "{METADATA_CATALOG}.ducklake_inlined_data_tables WHERE table_id = " +
+		                          table_id + " ORDER BY schema_version DESC LIMIT 1";
+		if (table->schema_version_changed && (table->created || table->altered)) {
+			if (!table->created) {
+				// like the original, a superseded inlined data table without rows is dropped
+				auto latest = Query(context, inlined_tables_sql);
+				if (!latest.empty()) {
+					auto name = GetText(latest[0][0]);
+					if (Query(context, "SELECT 1 FROM {METADATA_CATALOG}." + SQLIdentifier(name) + " LIMIT 1")
+					        .empty()) {
+						sql += "DELETE FROM {METADATA_CATALOG}.ducklake_inlined_data_tables WHERE table_id = " +
+						       table_id + " AND schema_version = " + std::to_string(GetInt(latest[0][1])) +
+						       ";\nDROP TABLE IF EXISTS {METADATA_CATALOG}." + SQLIdentifier(name) + ";\n";
+					}
+				}
+			}
+			if (has_inlined || GetInliningLimit(*this, context, table->name, table->columns, table->schema->id,
+			                                    table->id, &table->pending_options, false) > 0) {
+				sql += CreateInlinedTableSQL(*table, INLINED_SCHEMA_VERSION);
+				inlined_target = "ducklake_inlined_data_" + table_id + "_" + INLINED_SCHEMA_VERSION;
+			}
+		} else if (has_inlined) {
+			auto versions = Query(context, "SELECT max(schema_version) FROM "
+			                               "{METADATA_CATALOG}.ducklake_schema_versions WHERE table_id = " +
+			                                   table_id);
+			int64_t version = versions.empty() ? -1 : GetInt(versions[0][0]);
+			auto latest = Query(context, inlined_tables_sql);
+			if (!latest.empty() && GetInt(latest[0][1]) >= version) {
+				inlined_target = GetText(latest[0][0]);
+			} else {
+				if (version < 0) {
+					version = snapshot.schema_version;
+				}
+				sql += CreateInlinedTableSQL(*table, std::to_string(version));
+				inlined_target = InlinedTableName(table->id, version);
+			}
 		}
 		if (table->partition_changed) {
 			auto write_spec = [&](const std::vector<DLPartitionField> &spec, const std::string &end) {
@@ -2065,13 +2227,23 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 			WriteColumnCommentTags(sql, snap, table_id, table->columns);
 		}
 		if (!table->new_files.empty()) {
-			changes.push_back("inserted_into_table:" + table_id);
+			bool has_files = false;
+			for (auto &file : table->new_files) {
+				has_files = has_files || !file.inlined;
+			}
+			if (has_files) {
+				changes.push_back("inserted_into_table:" + table_id);
+			}
+			if (has_inlined) {
+				changes.push_back("inlined_insert:" + table_id);
+			}
 			int64_t record_count = 0;
 			int64_t file_size = 0;
 			auto row_id_start = Query(context, "SELECT next_row_id FROM {METADATA_CATALOG}.ducklake_table_stats "
 			                                   "WHERE table_id = " +
 			                                       table_id);
 			int64_t next_row_id = row_id_start.empty() ? 0 : GetInt(row_id_start[0][0], 0);
+			sql += TableColumnStatsSQL(*table, table_id, next_row_id == 0);
 			// the name maps of added files: one the table has already is reused
 			std::map<std::string, int64_t> name_maps;
 			for (auto &file : table->new_files) {
@@ -2121,6 +2293,26 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 				}
 			}
 			for (auto &file : table->new_files) {
+				if (file.inlined) {
+					file.row_id_start = next_row_id;
+					next_row_id += file.record_count;
+					record_count += file.record_count;
+					std::string columns;
+					for (auto &column : table->columns) {
+						columns += ", " + SQLIdentifier(column.name);
+					}
+					auto values = BufferProjection(file, table->columns, false);
+					auto row_id = std::to_string(file.row_id_start) + " + file_row_number";
+					if (file.inlined_row_ids) {
+						// an updated row keeps its row id
+						row_id = "COALESCE(" + SQLIdentifier(ROW_ID_COLUMN) + ", " + row_id + ")";
+					}
+					sql += "INSERT INTO {METADATA_CATALOG}." + SQLIdentifier(inlined_target) +
+					       " (row_id, begin_snapshot, end_snapshot" + columns + ") SELECT " + row_id + ", " + snap +
+					       ", NULL, " + values + " FROM read_parquet(" + SQLString(file.path) +
+					       ", file_row_number = true) ORDER BY file_row_number;\n";
+					continue;
+				}
 				file.id = next_file_id++;
 				file.row_id_start = next_row_id;
 				next_row_id += file.record_count;
@@ -2212,6 +2404,27 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 			}
 		}
 	}
+	for (auto &table : catalog->tables) {
+		if (table->dropped || table->inlined_deletes.empty()) {
+			continue;
+		}
+		bool any = false;
+		for (auto &entry : table->inlined_deletes) {
+			if (entry.second.empty()) {
+				continue;
+			}
+			any = true;
+			std::string ids;
+			for (auto id : entry.second) {
+				ids += (ids.empty() ? "" : ", ") + std::to_string(id);
+			}
+			sql += "UPDATE {METADATA_CATALOG}." + SQLIdentifier(entry.first) + " SET end_snapshot = " + snap +
+			       " WHERE end_snapshot IS NULL AND begin_snapshot < " + snap + " AND row_id IN (" + ids + ");\n";
+		}
+		if (any) {
+			changes.push_back("inlined_delete:" + std::to_string(table->id));
+		}
+	}
 	for (auto table_macros : {false, true}) {
 		auto kind = std::string(table_macros ? "table_macro" : "scalar_macro");
 		for (auto &macro : catalog->macros) {
@@ -2262,6 +2475,7 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 			       std::to_string(schema_version) + ", " + std::to_string(table_id) + ");\n";
 		}
 	}
+	sql = ReplaceText(sql, INLINED_SCHEMA_VERSION, std::to_string(schema_version));
 	ExecuteAll(*conn, database.Format(sql));
 }
 
@@ -2423,7 +2637,10 @@ void DuckLakeDatabase::Initialize(Connection &conn, VirtualCatalog::AttachInput 
 	auto given_data_path = GetTextOption(input, "data_path");
 	// options this implementation accepts without acting on them: everything is
 	// written to data files
-	for (auto option : {"data_inlining_row_limit", "override_data_path", "write_deletion_vectors",
+	if (auto limit = GetTextOption(input, "data_inlining_row_limit")) {
+		attach_inlining_limit = std::to_string(std::stoll(*limit));
+	}
+	for (auto option : {"override_data_path", "write_deletion_vectors",
 	                    "automatic_migration", "busy_timeout", "metadata_parameters"}) {
 		input.GetOption(option);
 	}

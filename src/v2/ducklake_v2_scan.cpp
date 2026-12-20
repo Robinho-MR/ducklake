@@ -25,6 +25,10 @@ struct ScanFile {
 	std::optional<int64_t> snapshot_id;
 	//! For a file added without the field ids of the table: the field id of each of its columns, by quoted path
 	std::map<std::string, int64_t> field_ids;
+	//! Whether the bounds of the column statistics are those of the rows the scan reads from the file
+	bool column_statistics_exact = false;
+	//! Whether the file is of the transaction: its rows are not in the committed table statistics
+	bool local = false;
 };
 
 constexpr const char *COLUMN_STATISTICS_TYPE = "MAP(VARCHAR, MAP(VARCHAR, VARCHAR))";
@@ -103,6 +107,7 @@ void ScanExec(TableFunction::ExecInput &input) {
 			// table's
 			fields.emplace_back("replace_field_ids", Value::Create(factory, true));
 		}
+		fields.emplace_back("column_statistics_exact", Value::Create(factory, file.column_statistics_exact));
 		files.SetValue(row, Value::CreateStruct(factory, fields));
 	}
 }
@@ -193,7 +198,8 @@ TableFunction MakeScanFunction(Factory &factory) {
 	                                                     "VARCHAR, column_statistics ") +
 	                                         COLUMN_STATISTICS_TYPE +
 	                                         ", column_values MAP(VARCHAR, BIGINT), field_ids "
-	                                         "MAP(VARCHAR, INTEGER), replace_field_ids BOOLEAN)"));
+	                                         "MAP(VARCHAR, INTEGER), replace_field_ids BOOLEAN, "
+	                                         "column_statistics_exact BOOLEAN)"));
 	function.SetInitGlobalCallback(ScanInitGlobal);
 	function.SetExecCallback(ScanExec);
 	return function;
@@ -201,6 +207,197 @@ TableFunction MakeScanFunction(Factory &factory) {
 
 Value MakeReaderSchema(Factory &factory, const std::vector<DLColumn> &columns) {
 	return MakeSchemaMap(factory, columns, 0, SchemaDepth(columns));
+}
+
+bool IsBoundedType(const std::string &type) {
+	// the types whose bounds read back the same on any connection: not those of a time zone
+	static const std::set<std::string> bounded_types = {
+	    "boolean", "int8",    "int16",   "int32",   "int64",   "int128", "uint8",     "uint16",       "uint32",
+	    "uint64",  "uint128", "float32", "float64", "date",    "time",   "timestamp", "timestamp_s", "timestamp_ms",
+	    "timestamp_ns"};
+	return bounded_types.count(type) > 0;
+}
+
+void ColumnBound::AddFile(const std::map<std::string, std::string> *stats, int64_t record_count) {
+	if (!stats) {
+		state = State::UNKNOWN;
+		null_known = false;
+		return;
+	}
+	auto nulls = stats->find("null_count");
+	std::optional<int64_t> file_nulls;
+	if (nulls != stats->end()) {
+		try {
+			file_nulls = std::stoll(nulls->second);
+		} catch (std::exception &) {
+		}
+	}
+	if (file_nulls) {
+		null_count += *file_nulls;
+	} else {
+		null_known = false;
+	}
+	count += record_count;
+	auto nan = stats->find("contains_nan");
+	if (nan != stats->end() && nan->second == "true") {
+		// NaN sorts above every value, and the writer leaves it out of the max
+		state = State::UNKNOWN;
+		return;
+	}
+	auto min = stats->find("min");
+	auto max = stats->find("max");
+	if (min != stats->end() && max != stats->end()) {
+		if (state != State::UNKNOWN) {
+			state = State::BOUNDED;
+			mins.push_back(min->second);
+			maxes.push_back(max->second);
+		}
+	} else if (!file_nulls || *file_nulls < record_count) {
+		// a file with values but no bounds
+		state = State::UNKNOWN;
+	}
+}
+
+std::string ColumnBound::BoundSQL(const char *function, const std::vector<std::string> &values,
+                                  const std::string &type) {
+	std::string list = "[";
+	for (idx_t i = 0; i < values.size(); i++) {
+		list += std::string(i == 0 ? "" : ", ") + "TRY_CAST(" + SQLString(values[i]) + " AS " + type + ")";
+	}
+	list += "]";
+	// a value that does not read back as the type leaves the bound unknown, instead of narrowing it
+	return "CASE WHEN list_count(" + list + ") = " + std::to_string(values.size()) + " THEN " + function + "(" +
+	       list + ") END";
+}
+
+//! The statistics of the table for the scan: for each top-level column, a bound across its files. The committed
+//! files are described by ducklake_table_column_stats, as in the original; the files of the transaction by their
+//! own statistics. A column without statistics for some of its rows has none.
+static std::map<std::string, std::map<std::string, std::string>>
+TableStatistics(DuckLakeTransaction &transaction, Context &context, int64_t table_id,
+                const std::vector<DLColumn> &columns, const std::vector<ScanFile> &files) {
+	static constexpr idx_t MAX_FILES = 10000;
+	std::map<std::string, std::map<std::string, std::string>> result;
+	if (files.empty() || files.size() > MAX_FILES) {
+		return result;
+	}
+	bool has_committed = false;
+	for (auto &file : files) {
+		has_committed = has_committed || !file.local;
+	}
+	// column id -> contains_null, min_value, max_value of the committed rows
+	struct CommittedStats {
+		std::optional<bool> contains_null;
+		std::optional<std::string> min;
+		std::optional<std::string> max;
+	};
+	std::map<int64_t, CommittedStats> committed;
+	if (has_committed) {
+		for (auto &row : transaction.Query(context, "SELECT column_id, contains_null, min_value, max_value FROM "
+		                                            "{METADATA_CATALOG}.ducklake_table_column_stats WHERE table_id = " +
+		                                                std::to_string(table_id))) {
+			auto &entry = committed[GetInt(row[0])];
+			if (!row[1].IsNull()) {
+				entry.contains_null = row[1].ToText() == "true";
+			}
+			if (!row[2].IsNull()) {
+				entry.min = row[2].ToText();
+			}
+			if (!row[3].IsNull()) {
+				entry.max = row[3].ToText();
+			}
+		}
+	}
+	std::string select;
+	std::vector<std::string> bounded;
+	for (auto &column : columns) {
+		if (!column.children.empty()) {
+			continue;
+		}
+		auto key = SQLIdentifier(column.name);
+		ColumnBound bound;
+		bool committed_nulls = false;
+		if (has_committed) {
+			auto row = committed.find(column.id);
+			if (row == committed.end()) {
+				continue;
+			}
+			auto &entry = row->second;
+			if (!entry.contains_null) {
+				bound.null_known = false;
+			} else {
+				committed_nulls = *entry.contains_null;
+			}
+			if (!entry.min || !entry.max) {
+				bound.state = ColumnBound::State::UNKNOWN;
+			} else {
+				bound.state = ColumnBound::State::BOUNDED;
+				bound.mins.push_back(*entry.min);
+				bound.maxes.push_back(*entry.max);
+			}
+		}
+		bool described = true;
+		for (auto &file : files) {
+			if (!file.local) {
+				continue;
+			}
+			auto stats = file.column_statistics.find(key);
+			if (stats == file.column_statistics.end()) {
+				described = false;
+				break;
+			}
+			auto rows = stats->second.find("count");
+			int64_t record_count = 0;
+			if (rows != stats->second.end()) {
+				try {
+					record_count = std::stoll(rows->second);
+				} catch (std::exception &) {
+				}
+			}
+			bound.AddFile(&stats->second, record_count);
+		}
+		if (!described) {
+			continue;
+		}
+		if (bound.null_known) {
+			auto &stats = result[key];
+			if (has_committed) {
+				// the committed rows tell only whether they hold a NULL
+				if (!committed_nulls && bound.null_count == 0) {
+					stats["null_count"] = "0";
+				}
+			} else {
+				stats["null_count"] = std::to_string(bound.null_count);
+				stats["count"] = std::to_string(bound.count);
+			}
+			if (stats.empty()) {
+				result.erase(key);
+			}
+		}
+		if (bound.state != ColumnBound::State::BOUNDED || !IsBoundedType(column.type)) {
+			continue;
+		}
+		select += std::string(select.empty() ? "" : ", ") + "(" +
+		          ColumnBound::BoundSQL("list_min", bound.mins, column.DuckDBType()) + ")::VARCHAR, (" +
+		          ColumnBound::BoundSQL("list_max", bound.maxes, column.DuckDBType()) + ")::VARCHAR";
+		bounded.push_back(key);
+	}
+	if (bounded.empty()) {
+		return result;
+	}
+	auto rows = transaction.Query(context, "SELECT " + select);
+	if (rows.size() != 1) {
+		return result;
+	}
+	for (idx_t i = 0; i < bounded.size(); i++) {
+		auto &min = rows[0][2 * i];
+		auto &max = rows[0][2 * i + 1];
+		if (!min.IsNull() && !max.IsNull()) {
+			result[bounded[i]]["min"] = min.ToText();
+			result[bounded[i]]["max"] = max.ToText();
+		}
+	}
+	return result;
 }
 
 void DuckLakeTable::BindScan(ScanBindInput &input) {
@@ -237,7 +434,10 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 	for (auto &file : transaction.GetFiles(context, *state)) {
 		ScanFile scan_file;
 		scan_file.path = file.path;
-		if (file.id < 0) {
+		scan_file.local = file.id < 0 && file.inlined_table.empty();
+		if (!file.inlined_table.empty()) {
+			// committed inlined rows hold their row ids and snapshots
+		} else if (file.id < 0) {
 			scan_file.row_id_start = local_row_id;
 			local_row_id += file.record_count;
 		} else {
@@ -255,7 +455,10 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 		}
 		// the bounds of the file let the reader skip it, as the original prunes
 		// files
-		for (auto &column : file.column_statistics) {
+		bool widened = false;
+		auto file_statistics = file.inlined ? InlinedBufferStatistics(file.path)
+		                                    : file.column_statistics;
+		for (auto &column : file_statistics) {
 			auto path = paths.find(column.first);
 			if (path == paths.end()) {
 				continue;
@@ -279,6 +482,7 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 								char text[64];
 								snprintf(text, sizeof(text), "%.17g", bound);
 								value = text;
+								widened = true;
 							}
 						} catch (std::exception &) {
 						}
@@ -309,8 +513,26 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 				scan_file.filter_query = DeleteFilterQuery(file.delete_path);
 			}
 		}
+		// the bounds of a data file that every row of it is read from are attained: they answer MIN and MAX
+		scan_file.column_statistics_exact = !file.inlined && file.delete_path.empty() && !scan_file.filter_query &&
+		                                    !widened && !scan_file.column_statistics.empty();
 		cardinality += static_cast<idx_t>(row_count);
 		data.files.push_back(std::move(scan_file));
+	}
+	auto table_statistics = TableStatistics(transaction, context, state->id, state->columns, data.files);
+	if (!table_statistics.empty()) {
+		auto &stats_factory = context.GetFactory();
+		std::vector<std::pair<Value, Value>> columns;
+		for (auto &column : table_statistics) {
+			std::vector<std::pair<Value, Value>> stats;
+			for (auto &stat : column.second) {
+				stats.emplace_back(Value::Create(stats_factory, varchar_t(stat.first)),
+				                   Value::Create(stats_factory, varchar_t(stat.second)));
+			}
+			columns.emplace_back(Value::Create(stats_factory, varchar_t(column.first)),
+			                     Value::CreateMap(stats_factory, stats));
+		}
+		input.SetReaderOption("column_statistics", Value::CreateMap(stats_factory, columns));
 	}
 	input.SetBindData<ScanData>(std::move(data));
 	input.SetCardinality(cardinality, exact);
@@ -510,6 +732,11 @@ void DuckLakeTable::PlanModification(ModifyPlanInput &input) {
 	transaction.CheckWritable("INSERT");
 	PlanParquetWrite(input, context, transaction, state->path, state->columns, state->schema->id, state->id,
 	                 GetWriteLayout(*state));
+	auto limit = GetInliningLimit(transaction, context, state->name, state->columns, state->schema->id, state->id,
+	                              &state->pending_options, true);
+	if (limit > 0) {
+		input.SetInlineRowLimit(limit);
+	}
 }
 
 namespace {
@@ -521,6 +748,21 @@ public:
 	}
 
 	void Sink(SinkInput &input) override {
+		if (input.HoldsRows()) {
+			// an insert within the inlining limit: its rows go to the metadata
+			auto chunk = input.GetChunk();
+			if (!held) {
+				auto &factory = input.GetContext().GetFactory();
+				std::vector<LogicalType> types;
+				for (auto &column : state->columns) {
+					types.push_back(factory.ParseType(column.DuckDBType()));
+				}
+				held.emplace(factory, types);
+			}
+			held->Append(chunk);
+			row_count += chunk.GetRowCount();
+			return;
+		}
 		std::vector<std::string> key_names;
 		if (!state->partition.empty()) {
 			key_names = PartitionKeyNames(state->partition, state->columns);
@@ -560,6 +802,10 @@ public:
 	}
 
 	void Finalize(FinalizeInput &input) override {
+		if (held && held->GetRowCount() > 0) {
+			AddInlinedRows(transaction, input.GetContext(), *state, "SELECT * FROM __ducklake_inlined_rows", false,
+			               &*held);
+		}
 		std::lock_guard<std::mutex> guard(transaction.lock);
 		state->new_files.insert(state->new_files.end(), files.begin(), files.end());
 		input.SetRowCount(row_count);
@@ -568,6 +814,8 @@ public:
 	DuckLakeTransaction &transaction;
 	std::shared_ptr<DLTableState> state;
 	std::vector<DLFile> files;
+	//! The rows of an insert within the inlining limit
+	std::optional<ColumnDataCollection> held;
 	idx_t row_count = 0;
 };
 
@@ -585,6 +833,12 @@ idx_t WriteDeletes(DuckLakeTransaction &transaction, Context &context, DLTableSt
 		if (file == files.end()) {
 			throw InvalidInputException("DuckLake cannot delete from the unknown file " + entry.first);
 		}
+		if (file->second.inlined) {
+			row_count += DeleteInlinedRows(transaction, context, state, file->second, entry.second);
+			std::lock_guard<std::mutex> guard(transaction.lock);
+			state.deleted_from = true;
+			continue;
+		}
 		std::string positions = "[";
 		for (idx_t i = 0; i < entry.second.size(); i++) {
 			positions += (i == 0 ? "" : ",") + std::to_string(entry.second[i]);
@@ -596,7 +850,7 @@ idx_t WriteDeletes(DuckLakeTransaction &transaction, Context &context, DLTableSt
 		}
 		DLNewDelete delete_file;
 		auto &data_file = file->second;
-		if (data_file.id >= 0 && data_file.partial_max < 0 &&
+		if (data_file.id >= 0 &&
 		    static_cast<int64_t>(entry.second.size()) + data_file.delete_count >= data_file.record_count) {
 			// every row of the file is deleted: the commit ends the file instead of
 			// writing a delete file
@@ -718,19 +972,36 @@ public:
 		std::map<std::string, std::vector<int64_t>> deleted;
 		std::vector<DLFile> files;
 		idx_t row_count = 0;
+		idx_t updated_count = 0;
+		for (auto &entry : rows) {
+			updated_count += entry.second.first.size();
+		}
+		// an update within the inlining limit inlines the rows it writes, as an insert does
+		auto limit = GetInliningLimit(transaction, context, state->name, state->columns, state->schema->id, state->id,
+		                              &state->pending_options, false);
+		bool inline_rows = limit > 0 && updated_count <= limit;
+		std::string inlined_select;
 		for (auto &entry : rows) {
 			std::string values;
 			for (idx_t i = 0; i < entry.second.second.size(); i++) {
 				values += (i == 0 ? "" : ", ") + entry.second.second[i];
 			}
-			auto path = state->path + "ducklake-" + GenerateUUID() + ".parquet";
 			auto row_ids = ", COALESCE(r." + SQLIdentifier(ROW_ID_COLUMN) + ", " + row_id_starts[entry.first] +
 			               " + r.file_row_number) AS " + SQLIdentifier(ROW_ID_COLUMN);
-			auto result = transaction.Query(
-			    context, "COPY (SELECT " + columns + row_ids + " FROM read_parquet(" + SQLString(entry.first) +
-			                 ", schema = " + schema + ", file_row_number = true) r JOIN (VALUES " + values + ") u(" +
-			                 aliases + ") ON r.file_row_number = u.pos ORDER BY u.pos ASC) TO " + SQLString(path) +
-			                 " (FORMAT parquet, FIELD_IDS " + field_id_option + ", RETURN_STATS)");
+			auto select = "SELECT " + columns + row_ids + " FROM read_parquet(" + SQLString(entry.first) +
+			              ", schema = " + schema + ", file_row_number = true) r JOIN (VALUES " + values + ") u(" +
+			              aliases + ") ON r.file_row_number = u.pos ORDER BY u.pos ASC";
+			if (inline_rows) {
+				inlined_select += (inlined_select.empty() ? "" : " UNION ALL ") + std::string("SELECT * FROM (") +
+				                  select + ")";
+				row_count += entry.second.first.size();
+				deleted[entry.first] = entry.second.first;
+				continue;
+			}
+			auto path = state->path + "ducklake-" + GenerateUUID() + ".parquet";
+			auto result = transaction.Query(context, "COPY (" + select + ") TO " + SQLString(path) +
+			                                             " (FORMAT parquet, FIELD_IDS " + field_id_option +
+			                                             ", RETURN_STATS)");
 			if (result.size() != 1) {
 				throw InvalidInputException("DuckLake failed to write the updated rows to " + path);
 			}
@@ -744,6 +1015,10 @@ public:
 			deleted[entry.first] = entry.second.first;
 		}
 		WriteDeletes(transaction, context, *state, deleted);
+		if (!inlined_select.empty()) {
+			// after the deletes, which rewrite the buffer of rows the transaction inlined
+			AddInlinedRows(transaction, context, *state, inlined_select, true, nullptr);
+		}
 		std::lock_guard<std::mutex> guard(transaction.lock);
 		state->new_files.insert(state->new_files.end(), files.begin(), files.end());
 		input.SetRowCount(row_count);

@@ -1,0 +1,42 @@
+# name: test/sql/stats/stats_float_to_double.test
+# description: the table bounds of a column promoted from FLOAT to DOUBLE do not prune its rows
+# group: [stats]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{UUID}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/stats_float_to_double')
+
+statement ok
+CREATE TABLE dl.f (id INTEGER, v FLOAT)
+
+statement ok
+INSERT INTO dl.f VALUES (1000, 0.1)
+
+statement ok
+ALTER TABLE dl.f ALTER v TYPE DOUBLE
+
+# the FLOAT 0.1 reads back as a DOUBLE above 0.1
+query I
+SELECT id FROM dl.f WHERE v > 0.1
+----
+1000
+
+statement ok
+INSERT INTO dl.f VALUES (2000, 0.05)
+
+query I
+SELECT id FROM dl.f WHERE v > 0.1
+----
+1000
+
+query II
+SELECT min(v) < 0.06, max(v) > 0.1 FROM dl.f
+----
+true	true

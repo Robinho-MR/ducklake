@@ -12,6 +12,7 @@
 
 #include "duckdb_cpp_extension.hpp"
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -143,6 +144,14 @@ struct DLFile {
 	//! first; and the id of the mapping in the metadata
 	std::vector<std::pair<std::vector<std::string>, int64_t>> name_map;
 	int64_t mapping_id = -1;
+	//! Whether the rows are inlined in the metadata, read from a buffer of the inlined file system
+	bool inlined = false;
+	//! For committed inlined rows: the metadata table holding them; empty for rows the transaction inlined
+	std::string inlined_table;
+	//! Whether the buffer holds the row id of each row, as the rows an update rewrites do
+	bool inlined_row_ids = false;
+	//! For rows the transaction inlined: the columns of the buffer, which an ALTER of the transaction may change
+	std::vector<DLColumn> inlined_columns;
 };
 
 //! A delete file the transaction wrote, holding every row deleted from a data
@@ -244,6 +253,12 @@ struct DLTableState {
 	std::vector<DLFile> new_files;
 	//! By the path of the data file
 	std::map<std::string, DLNewDelete> new_deletes;
+	//! The inlined data tables of the table, by schema version
+	std::map<int64_t, std::string> inlined_tables;
+	//! The row ids the transaction deleted from committed inlined rows, by inlined data table
+	std::map<std::string, std::set<int64_t>> inlined_deletes;
+	//! Counts the changes to inlined_deletes, which name the buffers of the committed inlined rows
+	int64_t inlined_delete_version = 0;
 };
 
 struct DLViewState {
@@ -413,6 +428,16 @@ public:
 	std::string pending_create_table_as_path;
 	//! The files the compaction functions of this transaction wrote
 	std::set<int64_t> compacted_files;
+	//! The tables whose inlined rows this transaction flushed
+	std::set<int64_t> flushed_tables;
+	//! Names the buffers of the inlined file system this transaction made
+	std::string inlined_key;
+
+	//! Runs one statement on the metadata in the transaction, which reads the collection as a table named `name`
+	std::vector<std::vector<Value>> QueryWithCollection(Context &context, const std::string &sql,
+	                                                    const std::string &name,
+	                                                    const ColumnDataCollection &collection,
+	                                                    const std::vector<std::string> &column_names);
 
 private:
 	Connection &GetConnection(Context &context);
@@ -479,6 +504,8 @@ public:
 	//! it
 	std::optional<std::string> pinned_version;
 	std::optional<std::string> pinned_time;
+	//! The DATA_INLINING_ROW_LIMIT of the attach, if given
+	std::optional<std::string> attach_inlining_limit;
 	VirtualScanFunction scan_function;
 
 private:
@@ -575,6 +602,72 @@ struct DLWriteLayout {
 	//! the stored ones
 	const std::map<std::string, std::optional<std::string>> *pending_options = nullptr;
 };
+
+//===--------------------------------------------------------------------===//
+// Data inlining
+//===--------------------------------------------------------------------===//
+//! The prefix of the buffers the inlined rows are read from, as parquet files
+constexpr const char *INLINED_PREFIX = "ducklake-inlined://";
+//! The name the rows a transaction inlines have, as in the original
+constexpr const char *INLINED_LOCAL_NAME = "__ducklake_inlined_transaction_local_data";
+//! The id a file of committed inlined rows has
+constexpr int64_t INLINED_FILE_ID = -3;
+void RegisterInlinedFileSystem(Extension &extension);
+bool IsInlinedPath(const std::string &path);
+//! Whether bounds of a column of the DuckLake type read back the same on any connection
+bool IsBoundedType(const std::string &type);
+//! A bound of a column across the statistics of files, as ducklake_table_column_stats keeps it
+struct ColumnBound {
+	enum class State { NO_VALUES, BOUNDED, UNKNOWN };
+	State state = State::NO_VALUES;
+	std::vector<std::string> mins;
+	std::vector<std::string> maxes;
+	bool null_known = true;
+	int64_t null_count = 0;
+	int64_t count = 0;
+
+	//! Adds the statistics of a file of the given number of rows, by statistic name; none when null
+	void AddFile(const std::map<std::string, std::string> *stats, int64_t record_count);
+	//! The SQL of a list function (list_min, list_max) over the values as the type; NULL when one does not cast
+	static std::string BoundSQL(const char *function, const std::vector<std::string> &values,
+	                            const std::string &type);
+};
+//! The column statistics of the rows of an inlined buffer, by column id; empty when unknown
+std::map<int64_t, std::map<std::string, std::string>> InlinedBufferStatistics(const std::string &path);
+//! A new path of the inlined file system, named `name`, for a buffer of the transaction
+std::string NewInlinedPath(DuckLakeTransaction &transaction, const std::string &name);
+//! Drops the buffers of a transaction
+void RemoveInlinedBuffers(const std::string &key);
+std::string InlinedTableName(int64_t table_id, int64_t schema_version);
+//! Why the rows of a table with these columns cannot be inlined; empty when they can
+std::string InliningObstacle(const std::vector<DLColumn> &columns);
+//! The number of rows up to which an insert into a table is inlined; 0 when it is written to files, with a warning
+//! logged when the columns are the reason
+idx_t GetInliningLimit(DuckLakeTransaction &transaction, Context &context, const std::string &table_name,
+                       const std::vector<DLColumn> &columns, int64_t schema_id, int64_t table_id,
+                       const std::map<std::string, std::optional<std::string>> *pending, bool log_obstacle);
+//! The FIELD_IDS option of a buffer of inlined rows, as SQL
+std::string InlinedFieldIds(Factory &factory, const std::vector<DLColumn> &columns, bool row_ids, bool snapshots);
+//! Writes rows a statement inlines to a new buffer of the transaction, appended to the rows the transaction
+//! inlined into the table before
+void AddInlinedRows(DuckLakeTransaction &transaction, Context &context, DLTableState &table, const std::string &select,
+                    bool row_ids, const ColumnDataCollection *collection);
+//! The columns of an inlined data table of a schema version, as the table's columns of the same ids: a SELECT list
+//! ending in ", ", and the columns it reads
+std::string InlinedProjection(const std::function<std::vector<std::vector<Value>>(const std::string &)> &query,
+                              const DLTableState &table, int64_t schema_version, std::vector<DLColumn> &read_columns);
+//! The SELECT list reading the buffer of rows the transaction inlined as the columns, matched by column id, and
+//! with the row id column when asked for
+std::string BufferProjection(const DLFile &file, const std::vector<DLColumn> &columns, bool row_ids);
+//! Materializes the committed inlined rows of a table, as the transaction sees them, and returns their files
+std::vector<DLFile> GetCommittedInlinedFiles(DuckLakeTransaction &transaction, Context &context, DLTableState &table);
+//! Deletes rows by position from a buffer of inlined rows
+idx_t DeleteInlinedRows(DuckLakeTransaction &transaction, Context &context, DLTableState &table, const DLFile &file,
+                        const std::vector<int64_t> &positions);
+//! Stands for the schema version of a commit in its SQL, until it is known
+constexpr const char *INLINED_SCHEMA_VERSION = "{INLINED_SCHEMA_VERSION}";
+//! The SQL that creates the inlined data table of a table at a schema version, and registers it
+std::string CreateInlinedTableSQL(const DLTableState &table, const std::string &schema_version);
 
 //===--------------------------------------------------------------------===//
 // Functions

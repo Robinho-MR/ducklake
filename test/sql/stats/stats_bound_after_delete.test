@@ -1,0 +1,115 @@
+# name: test/sql/stats/stats_bound_after_delete.test
+# description: Deleting the row with the minimum leaves stale bounds, which must not change query results
+# group: [stats]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{UUID}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS ducklake (DATA_PATH '{DATA_PATH}/stats_bound_after_delete', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE TABLE ducklake.test(i INTEGER);
+
+statement ok
+INSERT INTO ducklake.test FROM range(1, 101);
+
+statement ok
+INSERT INTO ducklake.test FROM range(200, 301);
+
+query I
+SELECT stats(i) FROM ducklake.test LIMIT 1
+----
+<REGEX>:.*max.*300.*min.*1.*
+
+# the file holding the minimum loses it: MIN and MAX are not answered from the stale bounds
+statement ok
+DELETE FROM ducklake.test WHERE i = 1
+
+query III
+SELECT min(i), max(i), count(*) FROM ducklake.test
+----
+2	300	200
+
+query I
+SELECT count(*) FROM ducklake.test WHERE i < 2
+----
+0
+
+query I
+SELECT min(i) FROM ducklake.test WHERE i >= 1
+----
+2
+
+# the bounds may stay stale, but they still bound the rows
+query I
+SELECT stats(i) FROM ducklake.test LIMIT 1
+----
+<REGEX>:.*max.*300.*min.*1.*
+
+# a delete in a transaction, before it commits
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM ducklake.test WHERE i = 300
+
+query II
+SELECT min(i), max(i) FROM ducklake.test
+----
+2	299
+
+statement ok
+COMMIT
+
+query II
+SELECT min(i), max(i) FROM ducklake.test
+----
+2	299
+
+# a file of this transaction that holds a new minimum
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO ducklake.test VALUES (-5), (1000)
+
+query II
+SELECT min(i), max(i) FROM ducklake.test
+----
+-5	1000
+
+query I
+SELECT count(*) FROM ducklake.test WHERE i < 0
+----
+1
+
+statement ok
+ROLLBACK
+
+query II
+SELECT min(i), max(i) FROM ducklake.test
+----
+2	299
+
+# inlined rows widen the bounds too
+statement ok
+CALL ducklake.set_option('data_inlining_row_limit', 10)
+
+statement ok
+INSERT INTO ducklake.test VALUES (-7)
+
+query II
+SELECT min(i), max(i) FROM ducklake.test
+----
+-7	299
+
+query I
+SELECT count(*) FROM ducklake.test WHERE i < 0
+----
+1

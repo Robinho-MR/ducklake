@@ -166,6 +166,19 @@ AND NOT EXISTS (
 		tables.push_back(GetInt(row[0]));
 	}
 	std::string table_filter = tables.empty() ? "" : "f.table_id IN (" + IdList(tables) + ") OR ";
+	// inlined rows no snapshot sees any more are deleted, and the inlined data tables of tables that are gone dropped
+	for (auto &inlined : writer.Query("SELECT table_id, table_name FROM "
+	                                  "{METADATA_CATALOG}.ducklake_inlined_data_tables")) {
+		auto name = SQLIdentifier(GetText(inlined[1]));
+		if (std::find(tables.begin(), tables.end(), GetInt(inlined[0])) != tables.end()) {
+			writer.Execute("DROP TABLE IF EXISTS {METADATA_CATALOG}." + name);
+			continue;
+		}
+		writer.Execute("DELETE FROM {METADATA_CATALOG}." + name +
+		               " WHERE end_snapshot IS NOT NULL AND NOT EXISTS (SELECT snapshot_id FROM "
+		               "{METADATA_CATALOG}.ducklake_snapshot WHERE snapshot_id >= begin_snapshot AND snapshot_id < "
+		               "end_snapshot)");
+	}
 
 	auto data_files =
 	    ResolveFiles(writer, "data_file_id", UnusedFilesQuery("ducklake_data_file", "data_file_id", table_filter));
@@ -611,9 +624,9 @@ struct WrittenFile {
 	int64_t footer_size = 0;
 };
 
-WrittenFile CopyToFile(MetadataWriter &writer, const std::string &query, const std::string &path,
-                       const std::string &field_ids) {
-	auto rows = writer.Query("COPY (" + query + ") TO " + SQLString(path) + " (FORMAT parquet, FIELD_IDS " + field_ids +
+WrittenFile CopyToFile(const std::function<Rows(const std::string &)> &run, const std::string &query,
+                       const std::string &path, const std::string &field_ids) {
+	auto rows = run("COPY (" + query + ") TO " + SQLString(path) + " (FORMAT parquet, FIELD_IDS " + field_ids +
 	                         ", RETURN_STATS)");
 	if (rows.size() != 1) {
 		throw InvalidInputException("DuckLake failed to write the compacted file " + path);
@@ -624,6 +637,11 @@ WrittenFile CopyToFile(MetadataWriter &writer, const std::string &query, const s
 	result.file_size = GetInt(rows[0][2], 0);
 	result.footer_size = GetInt(rows[0][3], 0);
 	return result;
+}
+
+WrittenFile CopyToFile(MetadataWriter &writer, const std::string &query, const std::string &path,
+                       const std::string &field_ids) {
+	return CopyToFile([&](const std::string &sql) { return writer.Query(sql); }, query, path, field_ids);
 }
 
 std::string StoredPath(const DLTableState &table, const std::string &path, bool &relative) {
@@ -753,7 +771,14 @@ std::vector<CompactionResult> MergeAdjacentFiles(Context &context, MetadataWrite
 		for (auto &file : merge) {
 			row_id_start = std::min(row_id_start, file.row_id_start);
 		}
-		auto written = CopyToFile(writer, query, CompactedFilePath(table, merge[0]), field_ids);
+		auto copy = [&](const std::string &sql) {
+			if (table.sort.empty()) {
+				return writer.Query(sql);
+			}
+			auto conn = context.ConnectInTransaction();
+			return FetchAll(conn.Execute(writer.database.Format(sql)));
+		};
+		auto written = CopyToFile(copy, query, CompactedFilePath(table, merge[0]), field_ids);
 		std::optional<int64_t> partial_max;
 		if (max_snapshot != begin_snapshot) {
 			partial_max = max_snapshot;
@@ -1046,6 +1071,41 @@ std::string ChangeColumns(const DLTableState &table, const std::string &alias) {
 	return ColumnList(table.columns, alias);
 }
 
+//! The inlined rows inserted, or deleted, in the snapshots of a change feed, as SQL selecting snapshot_id, rowid
+//! and the columns of the table; empty when the table has no inlined data
+std::string InlinedChangesSQL(Context &context, DuckLakeDatabase &database, const ChangeFeed &feed, bool deletions) {
+	auto &transaction = database.GetTransaction(context, false).Cast<DuckLakeTransaction>();
+	auto &table = *feed.table;
+	if (table.id < 0) {
+		return std::string();
+	}
+	auto range = std::to_string(feed.start) + " AND " + std::to_string(feed.end);
+	std::string result;
+	for (auto &inlined : transaction.Query(context, "SELECT table_name, schema_version FROM "
+	                                                "{METADATA_CATALOG}.ducklake_inlined_data_tables WHERE table_id = " +
+	                                                    std::to_string(table.id) + " ORDER BY schema_version")) {
+		std::vector<DLColumn> read_columns;
+		auto projection = InlinedProjection([&](const std::string &sql) { return transaction.Query(context, sql); },
+		                                    table, GetInt(inlined[1]), read_columns);
+		std::string columns;
+		for (auto &column : table.columns) {
+			std::string stored = "NULL";
+			for (auto &read : read_columns) {
+				if (read.id == column.id) {
+					stored = SQLIdentifier(read.name);
+				}
+			}
+			columns += ", " + stored + "::" + column.DuckDBType() + " AS " + SQLIdentifier(column.name);
+		}
+		auto snapshot = deletions ? "end_snapshot" : "begin_snapshot";
+		result += std::string(result.empty() ? "" : " UNION ALL ") + "SELECT snapshot_id, rowid" + columns +
+		          " FROM (SELECT " + projection + snapshot + " AS snapshot_id, row_id AS rowid FROM " +
+		          database.Format("{METADATA_CATALOG}." + SQLIdentifier(GetText(inlined[0]))) + " WHERE " +
+		          snapshot + " BETWEEN " + range + ")";
+	}
+	return result;
+}
+
 //! The rows inserted in the snapshots of a change feed: as SQL selecting
 //! snapshot_id, rowid and the columns of the table
 std::string InsertionsSQL(Context &context, DuckLakeDatabase &database, const ChangeFeed &feed) {
@@ -1060,7 +1120,11 @@ std::string InsertionsSQL(Context &context, DuckLakeDatabase &database, const Ch
 	                 " AND d.begin_snapshot <= " + std::to_string(feed.end) + " AND COALESCE(d.partial_max, " +
 	                 "d.begin_snapshot, d.end_snapshot) >= " + std::to_string(feed.start) + " ORDER BY d.data_file_id");
 	auto columns = ChangeColumns(*feed.table, "c");
+	auto inlined = InlinedChangesSQL(context, database, feed, false);
 	if (rows.empty()) {
+		if (!inlined.empty()) {
+			return inlined;
+		}
 		std::string nulls;
 		for (auto &column : feed.table->columns) {
 			nulls += ", NULL::" + column.DuckDBType() + " AS " + SQLIdentifier(column.name);
@@ -1077,10 +1141,14 @@ std::string InsertionsSQL(Context &context, DuckLakeDatabase &database, const Ch
 	auto source = FileRowsSQL(context.GetFactory(), *feed.table, "[" + paths + "]", "");
 	// a rewritten file holds the rows of the file it replaced: they are counted
 	// once
-	return "WITH files(path, begin_snapshot, row_id_start) AS (VALUES " + files +
-	       ") SELECT DISTINCT ON (c.snapshot_id, c.rowid) c.snapshot_id, "
-	       "c.rowid, " +
-	       columns + " FROM (" + source + ") c WHERE c.snapshot_id BETWEEN " + range;
+	auto result = "WITH files(path, begin_snapshot, row_id_start) AS (VALUES " + files +
+	              ") SELECT DISTINCT ON (c.snapshot_id, c.rowid) c.snapshot_id, "
+	              "c.rowid, " +
+	              columns + " FROM (" + source + ") c WHERE c.snapshot_id BETWEEN " + range;
+	if (inlined.empty()) {
+		return result;
+	}
+	return "SELECT * FROM (" + result + ") UNION ALL SELECT * FROM (" + inlined + ")";
 }
 
 //! The rows deleted in the snapshots of a change feed, with the values they
@@ -1120,10 +1188,10 @@ std::string DeletionsSQL(Context &context, DuckLakeDatabase &database, const Cha
 	                 "c.snapshot_id = d.end_snapshot AND (c.changes_made LIKE '%compacted_table:%' OR c.changes_made "
 	                 "LIKE '%merge_adjacent:%' OR c.changes_made LIKE '%dropped_table:%')) ORDER BY d.data_file_id");
 	rows.insert(rows.end(), std::make_move_iterator(ended.begin()), std::make_move_iterator(ended.end()));
-	if (rows.empty()) {
+	std::string result = InlinedChangesSQL(context, database, feed, true);
+	if (rows.empty() && result.empty()) {
 		return "SELECT NULL::BIGINT AS snapshot_id, NULL::BIGINT AS rowid" + nulls + " WHERE false";
 	}
-	std::string result;
 	auto &factory = context.GetFactory();
 	for (auto &row : rows) {
 		auto data_path = GetText(row[0]);
@@ -1651,6 +1719,211 @@ void AddDataFilesBindReplace(TableFunction::BindReplaceInput &input) {
 	input.ReplaceWithQuery("SELECT NULL::VARCHAR AS filename WHERE false");
 }
 
+//! Writes the live inlined rows of tables to data files, which keep the row id and snapshot of each row, and
+//! deletes them from the inlined data tables
+void FlushInlinedDataBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	auto &database = DuckLakeDatabase::Find(context, CatalogArgument(input));
+	auto &transaction = database.GetTransaction(context, false).Cast<DuckLakeTransaction>();
+	transaction.CheckWritable("flush inlined data");
+	auto schema_name = NamedArgument(input, "schema_name");
+	auto table_name = NamedArgument(input, "table_name");
+	if (table_name && !schema_name) {
+		schema_name = "main";
+	}
+	auto &catalog = transaction.GetCatalog(context);
+	std::vector<std::shared_ptr<DLTableState>> tables;
+	for (auto &table : catalog.tables) {
+		if (table->dropped || table->created || (schema_name && table->schema->name != *schema_name) ||
+		    (table_name && table->name != *table_name)) {
+			continue;
+		}
+		tables.push_back(table);
+	}
+	if (table_name && tables.empty()) {
+		throw InvalidInputException("Table \"" + *table_name + "\" not found in DuckLake \"" + database.name + "\"");
+	}
+	MetadataWriter writer(context, database);
+	CompactionSnapshot snapshot(writer);
+	std::string values;
+	for (auto &table : tables) {
+		if (!table_name && !AutoCompact(writer, CompactionTable {table->schema, table})) {
+			continue;
+		}
+		auto table_id = std::to_string(table->id);
+		int64_t flushed = 0;
+		auto inlined_tables = writer.Query("SELECT table_name, schema_version FROM "
+		                                   "{METADATA_CATALOG}.ducklake_inlined_data_tables WHERE table_id = " +
+		                                   table_id + " ORDER BY schema_version");
+		auto latest_version = inlined_tables.empty() ? -1 : GetInt(inlined_tables.back()[1]);
+		for (auto &inlined : inlined_tables) {
+			auto name = SQLIdentifier(GetText(inlined[0]));
+			// rows the calling transaction deletes stay inlined, for its commit to end them
+			std::string live_filter = " WHERE end_snapshot IS NULL";
+			auto deleted = table->inlined_deletes.find(GetText(inlined[0]));
+			if (deleted != table->inlined_deletes.end() && !deleted->second.empty()) {
+				std::string ids;
+				for (auto id : deleted->second) {
+					ids += (ids.empty() ? "" : ", ") + std::to_string(id);
+				}
+				live_filter += " AND row_id NOT IN (" + ids + ")";
+			}
+			auto live = writer.Query("SELECT count(*), min(begin_snapshot), max(begin_snapshot), min(row_id) FROM "
+			                         "{METADATA_CATALOG}." +
+			                         name + live_filter);
+			auto count = live.empty() ? 0 : GetInt(live[0][0], 0);
+			if (count == 0) {
+				continue;
+			}
+			std::vector<DLColumn> read_columns;
+			auto projection = InlinedProjection([&](const std::string &sql) { return writer.Query(sql); }, *table,
+			                                    GetInt(inlined[1]), read_columns);
+			auto order = table->sort.empty() ? std::string(SQLIdentifier(ROW_ID_COLUMN)) : SortOrderBy(table->sort);
+			// a partitioned table gets a file per partition, as an insert writes them
+			std::string key_select;
+			std::string partition_by;
+			std::vector<std::string> key_names;
+			bool any_identity = false;
+			if (!table->partition.empty() && table->partition_id >= 0) {
+				auto names = PartitionKeyNames(table->partition, table->columns);
+				for (idx_t i = 0; i < table->partition.size(); i++) {
+					auto &field = table->partition[i];
+					auto source = std::find_if(read_columns.begin(), read_columns.end(),
+					                           [&](const DLColumn &column) { return column.id == field.column_id; });
+					if (source == read_columns.end()) {
+						key_names.clear();
+						break;
+					}
+					key_names.push_back(names[i]);
+					partition_by += (partition_by.empty() ? "" : ", ") + SQLIdentifier(names[i]);
+					if (field.transform == "identity" && Lower(source->name) == Lower(names[i])) {
+						any_identity = true;
+					} else {
+						key_select += ", " + PartitionKeyExpression(field, *source) + " AS " + SQLIdentifier(names[i]);
+					}
+				}
+			}
+			auto query = "SELECT * FROM (SELECT " + projection + "row_id AS " + SQLIdentifier(ROW_ID_COLUMN) +
+			             ", begin_snapshot AS " + SQLIdentifier(SNAPSHOT_ID_COLUMN) +
+			             (key_names.empty() ? std::string() : key_select) + " FROM {METADATA_CATALOG}." + name +
+			             live_filter + ") ORDER BY " + order;
+			CreateDirectories(context, table->path);
+			auto field_ids = InlinedFieldIds(factory, read_columns, true, true);
+			// a sort expression may use a macro of the calling transaction, which only its connection sees
+			auto copy = [&](const std::string &sql) {
+				if (table->sort.empty()) {
+					return writer.Query(sql);
+				}
+				auto conn = context.ConnectInTransaction();
+				return FetchAll(conn.Execute(database.Format(sql)));
+			};
+			std::vector<std::pair<WrittenFile, std::vector<std::optional<std::string>>>> files;
+			if (key_names.empty()) {
+				auto path = table->path + "ducklake-" + GenerateUUID() + ".parquet";
+				files.emplace_back(CopyToFile(copy, query, path, field_ids), std::vector<std::optional<std::string>>());
+			} else {
+				auto rows = copy("COPY (" + query + ") TO " + SQLString(table->path) +
+				                         " (FORMAT parquet, FIELD_IDS " + field_ids + ", PARTITION_BY (" +
+				                         partition_by + "), WRITE_PARTITION_COLUMNS " +
+				                         (any_identity ? "true" : "false") +
+				                         ", FILENAME_PATTERN 'ducklake-{uuid}', OVERWRITE_OR_IGNORE true, RETURN_STATS)");
+				for (auto &row : rows) {
+					WrittenFile written;
+					written.path = GetText(row[0]);
+					written.record_count = GetInt(row[1], 0);
+					written.file_size = GetInt(row[2], 0);
+					written.footer_size = GetInt(row[3], 0);
+					// the value of each key, from the hive path of the file
+					std::vector<std::optional<std::string>> values;
+					for (auto &key : key_names) {
+						std::optional<std::string> value;
+						auto marker = "/" + key + "=";
+						auto pos = written.path.rfind(marker);
+						if (pos != std::string::npos) {
+							auto start = pos + marker.size();
+							auto text = written.path.substr(start, written.path.find('/', start) - start);
+							std::string decoded;
+							for (idx_t c = 0; c < text.size(); c++) {
+								if (text[c] == '%' && c + 2 < text.size()) {
+									decoded += static_cast<char>(std::stoi(text.substr(c + 1, 2), nullptr, 16));
+									c += 2;
+								} else {
+									decoded += text[c];
+								}
+							}
+							if (decoded != "NULL") {
+								value = decoded;
+							}
+						}
+						values.push_back(value);
+					}
+					files.emplace_back(written, values);
+				}
+			}
+			for (auto &entry : files) {
+				auto &written = entry.first;
+				if (written.record_count == 0) {
+					continue;
+				}
+				auto file_stats = writer.Query("SELECT min(" + SQLIdentifier(SNAPSHOT_ID_COLUMN) + "), max(" +
+				                               SQLIdentifier(SNAPSHOT_ID_COLUMN) + "), min(" +
+				                               SQLIdentifier(ROW_ID_COLUMN) + ") FROM read_parquet(" +
+				                               SQLString(written.path) + ")");
+				auto file_id = snapshot.next_file_id++;
+				bool relative;
+				auto stored = StoredPath(*table, written.path, relative);
+				auto partition_id = entry.second.empty() ? std::string("NULL") : std::to_string(table->partition_id);
+				std::string sql = "INSERT INTO {METADATA_CATALOG}.ducklake_data_file (data_file_id, table_id, "
+				                  "begin_snapshot, end_snapshot, file_order, path, path_is_relative, file_format, "
+				                  "record_count, file_size_bytes, footer_size, row_id_start, partial_max, partition_id) "
+				                  "VALUES (" +
+				                  std::to_string(file_id) + ", " + table_id + ", " +
+				                  std::to_string(GetInt(file_stats[0][0])) + ", NULL, NULL, " + SQLString(stored) + ", " +
+				                  (relative ? "true" : "false") + ", 'parquet', " +
+				                  std::to_string(written.record_count) + ", " + std::to_string(written.file_size) +
+				                  ", " + std::to_string(written.footer_size) + ", " +
+				                  std::to_string(GetInt(file_stats[0][2])) + ", " +
+				                  std::to_string(GetInt(file_stats[0][1])) + ", " + partition_id + ");\n";
+				for (idx_t i = 0; i < entry.second.size(); i++) {
+					sql += "INSERT INTO {METADATA_CATALOG}.ducklake_file_partition_value VALUES (" +
+					       std::to_string(file_id) + ", " + table_id + ", " + std::to_string(i) + ", " +
+					       (entry.second[i] ? SQLString(*entry.second[i]) : std::string("NULL")) + ");\n";
+				}
+				sql += "UPDATE {METADATA_CATALOG}.ducklake_table_stats SET file_size_bytes = file_size_bytes + " +
+				       std::to_string(written.file_size) + " WHERE table_id = " + table_id;
+				writer.Execute(sql);
+			}
+			writer.Execute("DELETE FROM {METADATA_CATALOG}." + name + live_filter);
+			flushed += count;
+			// like the original, an emptied inlined data table of an older schema version is dropped
+			if (GetInt(inlined[1]) != latest_version &&
+			    writer.Query("SELECT 1 FROM {METADATA_CATALOG}." + name + " LIMIT 1").empty()) {
+				writer.Execute("DELETE FROM {METADATA_CATALOG}.ducklake_inlined_data_tables WHERE table_id = " +
+				               table_id + " AND schema_version = " + std::to_string(GetInt(inlined[1])) +
+				               ";\nDROP TABLE IF EXISTS {METADATA_CATALOG}." + name);
+			}
+		}
+		if (flushed == 0) {
+			continue;
+		}
+		snapshot.changes.push_back("flushed_inlined:" + table_id);
+		transaction.flushed_tables.insert(table->id);
+		values += std::string(values.empty() ? "" : ", ") + "(" + SQLString(table->schema->name) + ", " +
+		          SQLString(table->name) + ", " + std::to_string(flushed) + "::BIGINT)";
+	}
+	if (!snapshot.changes.empty()) {
+		snapshot.Write(writer);
+		writer.Commit();
+	}
+	if (values.empty()) {
+		input.ReplaceWithQuery("SELECT NULL::VARCHAR AS schema_name, NULL::VARCHAR AS table_name, NULL::BIGINT AS "
+		                       "rows_flushed WHERE false");
+		return;
+	}
+	input.ReplaceWithQuery("SELECT * FROM (VALUES " + values + ") t(schema_name, table_name, rows_flushed)");
+}
+
 } // namespace
 
 void RegisterMaintenanceFunctions(Extension &extension, Factory &factory) {
@@ -1678,6 +1951,8 @@ void RegisterMaintenanceFunctions(Extension &extension, Factory &factory) {
 	                    change_types);
 	RegisterBindReplace(extension, factory, "ducklake_table_deletions", TableDeletionsBindReplace, 5, {}, change_types);
 	RegisterBindReplace(extension, factory, "ducklake_table_changes", TableChangesBindReplace, 5, {}, change_types);
+	RegisterBindReplace(extension, factory, "ducklake_flush_inlined_data", FlushInlinedDataBindReplace, 1,
+	                    {"schema_name", "table_name"});
 	RegisterBindReplace(extension, factory, "ducklake_add_data_files", AddDataFilesBindReplace, 3,
 	                    {"schema", "allow_missing BOOLEAN=false", "ignore_extra_columns BOOLEAN=false",
 	                     "hive_partitioning BOOLEAN=true"},

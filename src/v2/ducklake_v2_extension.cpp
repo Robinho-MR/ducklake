@@ -132,15 +132,6 @@ void ListFilesBindReplace(TableFunction::BindReplaceInput &input) {
 	                    " AND t.table_name = " + SQLString(table.ToText()) + " ORDER BY d.data_file_id ASC"));
 }
 
-//! Nothing is inlined: every row is written to a data file, so there is nothing
-//! to flush
-void FlushInlinedDataBindReplace(TableFunction::BindReplaceInput &input) {
-	DuckLakeDatabase::Find(input.GetContext(), CatalogArgument(input));
-	input.ReplaceWithQuery("SELECT NULL::VARCHAR AS schema_name, NULL::VARCHAR "
-	                       "AS table_name, NULL::BIGINT AS "
-	                       "rows_flushed WHERE false");
-}
-
 //! The newest snapshot committed through this attachment
 void LastCommittedSnapshotBindReplace(TableFunction::BindReplaceInput &input) {
 	auto &database = DuckLakeDatabase::Find(input.GetContext(), CatalogArgument(input));
@@ -405,8 +396,6 @@ void RegisterFunctions(Extension &extension, Factory &factory) {
 	RegisterBindReplace(extension, factory, "ducklake_snapshots", SnapshotsBindReplace, 1);
 	RegisterBindReplace(extension, factory, "ducklake_current_snapshot", CurrentSnapshotBindReplace, 1);
 	RegisterBindReplace(extension, factory, "ducklake_table_info", TableInfoBindReplace, 1);
-	RegisterBindReplace(extension, factory, "ducklake_flush_inlined_data", FlushInlinedDataBindReplace, 1,
-	                    {"schema_name", "table_name"});
 	RegisterBindReplace(extension, factory, "ducklake_list_files", ListFilesBindReplace, 2,
 	                    {"schema", "snapshot_version", "snapshot_time"});
 	RegisterBindReplace(extension, factory, "ducklake_last_committed_snapshot", LastCommittedSnapshotBindReplace, 1);
@@ -463,5 +452,6 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	    .SetTableClauseSupported(TableClause::SORTED_BY)
 	    .SetTableClauseSupported(TableClause::WITH_OPTIONS);
 	extension.Register(catalog);
+	ducklake_v2::RegisterInlinedFileSystem(extension);
 	ducklake_v2::RegisterFunctions(extension, factory);
 }
