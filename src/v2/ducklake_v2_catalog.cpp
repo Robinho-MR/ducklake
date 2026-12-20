@@ -2358,6 +2358,21 @@ static std::string StatText(const std::map<std::string, std::string> &stats, con
 	return quote ? SQLString(entry->second) : entry->second;
 }
 
+// writes value_count (non NULL values) and null_count, both unknown unless both are known
+static std::string ValueCountText(const std::map<std::string, std::string> &stats) {
+	auto values = stats.find("num_values");
+	auto nulls = stats.find("null_count");
+	if (values == stats.end() || nulls == stats.end()) {
+		return "NULL, NULL";
+	}
+	auto value_count = std::stoull(values->second);
+	auto null_count = std::stoull(nulls->second);
+	if (null_count > value_count) {
+		return "NULL, NULL";
+	}
+	return std::to_string(value_count - null_count) + ", " + nulls->second;
+}
+
 void DuckLakeTransaction::WriteCommit(Context &context) {
 	auto snapshot_id = snapshot.id + 1;
 	auto next_catalog_id = snapshot.next_catalog_id;
@@ -2751,8 +2766,7 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 					       std::string(database.SupportsV1_1() ? ", min_is_exact, max_is_exact" : "") +
 					       ") VALUES (" +
 					       std::to_string(file.id) + ", " + table_id + ", " + std::to_string(stats.first) + ", " +
-					       StatText(values, "column_size_bytes", false) + ", " + StatText(values, "num_values", false) +
-					       ", " + StatText(values, "null_count", false) + ", " + StatText(values, "min", true) + ", " +
+					       StatText(values, "column_size_bytes", false) + ", " + ValueCountText(values) + ", " + StatText(values, "min", true) + ", " +
 					       StatText(values, "max", true) + ", " + StatText(values, "contains_nan", false) + ", NULL" +
 					       (database.SupportsV1_1() ? ", " + StatText(values, "min_is_exact", false) + ", " +
 					                                      StatText(values, "max_is_exact", false)

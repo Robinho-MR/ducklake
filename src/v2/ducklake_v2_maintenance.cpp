@@ -243,7 +243,8 @@ AND NOT EXISTS (
 
 //! The cut-off of an option such as expire_older_than, as SQL
 std::string OlderThanSQL(const std::string &interval) {
-	return "NOW() - CAST(" + SQLString(interval) + " AS INTERVAL)";
+	// through TIMESTAMP, whose arithmetic does not need ICU
+	return "CAST(CAST(NOW() AS TIMESTAMP) - CAST(" + SQLString(interval) + " AS INTERVAL) AS TIMESTAMPTZ)";
 }
 
 void ExpireSnapshotsBindReplace(TableFunction::BindReplaceInput &input) {
