@@ -1543,10 +1543,12 @@ private:
 };
 
 DLFile AddedFile(Connection &conn, const DLTableState &table, const std::string &path, bool allow_missing,
-                 bool ignore_extra) {
+                 bool ignore_extra, bool exactness) {
 	DLFile file;
 	file.path = path;
-	auto metadata = FetchAll(conn.Execute("SELECT num_rows, file_size_bytes, footer_size FROM parquet_file_metadata(" +
+	file.external = true;
+	auto metadata = FetchAll(conn.Execute("SELECT num_rows, file_size_bytes, footer_size, num_row_groups FROM "
+	                                      "parquet_file_metadata(" +
 	                                      SQLString(path) + ")"));
 	if (metadata.empty()) {
 		throw InvalidInputException("Failed to add data files: \"" + path + "\" is not a Parquet file");
@@ -1554,6 +1556,7 @@ DLFile AddedFile(Connection &conn, const DLTableState &table, const std::string 
 	file.record_count = GetInt(metadata[0][0], 0);
 	file.file_size = GetInt(metadata[0][1], 0);
 	file.footer_size = GetInt(metadata[0][2], 0);
+	file.row_group_count = GetInt(metadata[0][3], -1);
 	auto schema_rows = FetchAll(conn.Execute("SELECT name, field_id, repetition_type, converted_type, logical_type, "
 	                                         "duckdb_type, num_children FROM parquet_schema(" +
 	                                         SQLString(path) + ") ORDER BY column_id"));
@@ -1578,21 +1581,29 @@ DLFile AddedFile(Connection &conn, const DLTableState &table, const std::string 
 		}
 		auto type = added.column->DuckDBType();
 		auto filter = " FILTER (WHERE column_id = " + std::to_string(added.element->leaf) + ")";
+		// a catalog that records exactness keeps truncated bounds, flagged; an older one only exact ones
 		auto bound = [&](const std::string &agg, const std::string &field, const std::string &exact) {
-			return "CASE WHEN bool_and(" + field + " IS NOT NULL AND " + exact + " IS NOT false)" + filter + " THEN " +
-			       agg + "(TRY_CAST(" + field + " AS " + type + "))" + filter + "::VARCHAR END";
+			auto condition = exactness ? field + " IS NOT NULL" : field + " IS NOT NULL AND " + exact + " IS NOT false";
+			return "CASE WHEN bool_and(" + condition + ")" + filter + " THEN " + agg + "(TRY_CAST(" + field + " AS " +
+			       type + "))" + filter + "::VARCHAR END";
+		};
+		// the exactness of the row group that attains the bound
+		auto attained = [&](const std::string &agg, const std::string &field, const std::string &exact) {
+			return agg + "(" + exact + " IS NOT false, TRY_CAST(" + field + " AS " + type + "))" + filter;
 		};
 		stats_sql += std::string(leaves.empty() ? "" : ", ") + "sum(stats_null_count)" + filter + ", count(*)" +
 		             filter + " = count(stats_null_count)" + filter + ", sum(num_values)" + filter +
 		             ", sum(total_compressed_size)" + filter + ", " + bound("min", "stats_min_value", "min_is_exact") +
-		             ", " + bound("max", "stats_max_value", "max_is_exact") + ", bool_or(stats_nan_count > 0)" + filter;
+		             ", " + bound("max", "stats_max_value", "max_is_exact") + ", bool_or(stats_nan_count > 0)" + filter +
+		             ", " + attained("arg_min", "stats_min_value", "min_is_exact") + ", " +
+		             attained("arg_max", "stats_max_value", "max_is_exact");
 		leaves.push_back(&added);
 	}
 	if (!leaves.empty() && file.record_count > 0) {
 		auto stats = FetchAll(conn.Execute("SELECT " + stats_sql + " FROM parquet_metadata(" + SQLString(path) + ")"));
 		for (idx_t i = 0; i < leaves.size(); i++) {
 			auto &column = *leaves[i]->column;
-			auto row = &stats[0][i * 7];
+			auto row = &stats[0][i * 9];
 			auto &values = file.column_statistics[column.id];
 			bool has_null_count = !row[0].IsNull() && GetText(row[1]) == "true";
 			if (has_null_count) {
@@ -1616,6 +1627,12 @@ DLFile AddedFile(Connection &conn, const DLTableState &table, const std::string 
 			}
 			if (!row[6].IsNull()) {
 				values["contains_nan"] = GetText(row[6]);
+			}
+			if (exactness && !row[4].IsNull() && !row[7].IsNull()) {
+				values["min_is_exact"] = GetText(row[7]);
+			}
+			if (exactness && !row[5].IsNull() && !row[8].IsNull()) {
+				values["max_is_exact"] = GetText(row[8]);
 			}
 		}
 	}
@@ -1698,7 +1715,7 @@ void AddDataFilesBindReplace(TableFunction::BindReplaceInput &input) {
 			if (!seen.insert(file_path).second) {
 				continue;
 			}
-			files.push_back(AddedFile(conn, *table, file_path, allow_missing, ignore_extra));
+			files.push_back(AddedFile(conn, *table, file_path, allow_missing, ignore_extra, database.SupportsV1_1()));
 		}
 	}
 	{

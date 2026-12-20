@@ -251,6 +251,10 @@ void ColumnBound::AddFile(const std::map<std::string, std::string> *stats, int64
 			state = State::BOUNDED;
 			mins.push_back(min->second);
 			maxes.push_back(max->second);
+			auto min_flag = stats->find("min_is_exact");
+			auto max_flag = stats->find("max_is_exact");
+			min_exact.push_back(min_flag == stats->end() || min_flag->second != "false");
+			max_exact.push_back(max_flag == stats->end() || max_flag->second != "false");
 		}
 	} else if (!file_nulls || *file_nulls < record_count) {
 		// a file with values but no bounds
@@ -268,6 +272,16 @@ std::string ColumnBound::BoundSQL(const char *function, const std::vector<std::s
 	// a value that does not read back as the type leaves the bound unknown, instead of narrowing it
 	return "CASE WHEN list_count(" + list + ") = " + std::to_string(values.size()) + " THEN " + function + "(" +
 	       list + ") END";
+}
+
+std::string ColumnBound::ExactSQL(const std::string &bound, const std::vector<std::string> &values,
+                                  const std::vector<bool> &exact, const std::string &type) {
+	std::string rows;
+	for (idx_t i = 0; i < values.size(); i++) {
+		rows += std::string(i == 0 ? "" : ", ") + "(TRY_CAST(" + SQLString(values[i]) + " AS " + type + "), " +
+		        (i < exact.size() && !exact[i] ? "false" : "true") + ")";
+	}
+	return "(SELECT bool_and(e) FROM (VALUES " + rows + ") t(v, e) WHERE v = " + bound + ")";
 }
 
 //! The statistics of the table for the scan: for each top-level column, a bound across its files. The committed
@@ -462,6 +476,13 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 			auto path = paths.find(column.first);
 			if (path == paths.end()) {
 				continue;
+			}
+			// a truncated bound still prunes, but does not answer MIN and MAX
+			for (auto flag : {"min_is_exact", "max_is_exact"}) {
+				auto entry = column.second.find(flag);
+				if (entry != column.second.end() && entry->second == "false") {
+					widened = true;
+				}
 			}
 			auto &stats = scan_file.column_statistics[path->second];
 			for (auto &stat : column.second) {
@@ -785,6 +806,10 @@ public:
 			file.file_size = static_cast<int64_t>(written.file_size);
 			file.footer_size = static_cast<int64_t>(written.footer_size);
 			file.column_statistics = StatisticsByColumnId(state->columns, written.column_statistics);
+			auto row_groups = written.extra_info.find("row_group_count");
+			if (row_groups != written.extra_info.end() && !row_groups->second.IsNull()) {
+				file.row_group_count = GetInt(row_groups->second, -1);
+			}
 			for (auto &column : file.column_statistics) {
 				auto values = column.second.find("num_values");
 				if (file.record_count > 0 && values != column.second.end() && values->second == "0") {
@@ -874,9 +899,13 @@ idx_t WriteDeletes(DuckLakeTransaction &transaction, Context &context, DLTableSt
 		    static_cast<int64_t>(entry.second.size()) + data_file.delete_count >= data_file.record_count) {
 			// every row of a file the transaction wrote is deleted: the file and its delete file go away
 			row_count += entry.second.size();
-			RemoveWrittenFile(context, data_file.path);
-			RemoveWrittenFile(context, replaced_delete);
 			std::lock_guard<std::mutex> guard(transaction.lock);
+			if (!data_file.external) {
+				state.obsolete_files.push_back(data_file.path);
+			}
+			if (!replaced_delete.empty()) {
+				state.obsolete_files.push_back(replaced_delete);
+			}
 			state.new_deletes.erase(entry.first);
 			for (auto it = state.new_files.begin(); it != state.new_files.end(); ++it) {
 				if (it->path == entry.first) {
@@ -893,8 +922,10 @@ idx_t WriteDeletes(DuckLakeTransaction &transaction, Context &context, DLTableSt
 			// writing a delete file
 			delete_file.delete_count = data_file.record_count;
 			row_count += entry.second.size();
-			RemoveWrittenFile(context, replaced_delete);
 			std::lock_guard<std::mutex> guard(transaction.lock);
+			if (!replaced_delete.empty()) {
+				state.obsolete_files.push_back(replaced_delete);
+			}
 			state.new_deletes[entry.first] = delete_file;
 			state.deleted_from = true;
 			continue;
@@ -909,9 +940,22 @@ idx_t WriteDeletes(DuckLakeTransaction &transaction, Context &context, DLTableSt
 		delete_file.delete_count = GetInt(rows[0][1], 0);
 		delete_file.file_size = GetInt(rows[0][2], 0);
 		delete_file.footer_size = GetInt(rows[0][3], 0);
+		if (rows[0].size() > 6 && !rows[0][6].IsNull()) {
+			// the extra_info map of RETURN_STATS, e.g. {row_group_count=1}
+			auto text = rows[0][6].ToText();
+			auto key = text.find("row_group_count=");
+			if (key != std::string::npos) {
+				try {
+					delete_file.row_group_count = std::stoll(text.substr(key + 16));
+				} catch (std::exception &) {
+				}
+			}
+		}
 		row_count += entry.second.size();
-		RemoveWrittenFile(context, replaced_delete);
 		std::lock_guard<std::mutex> guard(transaction.lock);
+		if (!replaced_delete.empty()) {
+			state.obsolete_files.push_back(replaced_delete);
+		}
 		state.new_deletes[entry.first] = delete_file;
 		state.deleted_from = true;
 	}

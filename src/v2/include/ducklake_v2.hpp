@@ -143,6 +143,10 @@ struct DLFile {
 	//! The statistics of the leaf columns: by column id, then by name, e.g. min,
 	//! max, null_count, contains_nan
 	std::map<int64_t, std::map<std::string, std::string>> column_statistics;
+	//! The number of row groups of a parquet file the transaction wrote; -1 when unknown
+	int64_t row_group_count = -1;
+	//! A file ducklake_add_data_files adds: it is not the transaction's to remove
+	bool external = false;
 	//! The partition spec the file was written with; -1 for none
 	int64_t partition_id = -1;
 	//! The value of each partition key, by key index; nothing for NULL
@@ -170,6 +174,8 @@ struct DLNewDelete {
 	int64_t delete_count = 0;
 	int64_t file_size = 0;
 	int64_t footer_size = 0;
+	//! -1 when unknown
+	int64_t row_group_count = -1;
 };
 
 struct DLSchemaState {
@@ -260,6 +266,8 @@ struct DLTableState {
 	std::vector<DLFile> new_files;
 	//! By the path of the data file
 	std::map<std::string, DLNewDelete> new_deletes;
+	//! Files the transaction wrote and no longer needs, removed once it ends: a statement may still read them
+	std::vector<std::string> obsolete_files;
 	//! The inlined data tables of the table, by schema version
 	std::map<int64_t, std::string> inlined_tables;
 	//! The row ids the transaction deleted from committed inlined rows, by inlined data table
@@ -440,6 +448,8 @@ public:
 	void CheckWritable(const char *operation);
 	//! Removes the data and delete files the transaction wrote for a table and did not commit
 	void RemoveUncommittedFiles(Context &context, DLTableState &table);
+	//! Removes the files the transaction wrote and replaced
+	void RemoveObsoleteFiles(Context &context, DLTableState &table);
 
 	DuckLakeDatabase &database;
 	bool read_only;
@@ -667,6 +677,9 @@ struct ColumnBound {
 	State state = State::NO_VALUES;
 	std::vector<std::string> mins;
 	std::vector<std::string> maxes;
+	//! Whether each bound is attained, rather than truncated
+	std::vector<bool> min_exact;
+	std::vector<bool> max_exact;
 	bool null_known = true;
 	int64_t null_count = 0;
 	int64_t count = 0;
@@ -676,6 +689,9 @@ struct ColumnBound {
 	//! The SQL of a list function (list_min, list_max) over the values as the type; NULL when one does not cast
 	static std::string BoundSQL(const char *function, const std::vector<std::string> &values,
 	                            const std::string &type);
+	//! The SQL of whether the files that attain a bound all attain it exactly
+	static std::string ExactSQL(const std::string &bound, const std::vector<std::string> &values,
+	                            const std::vector<bool> &exact, const std::string &type);
 };
 //! The column statistics of the rows of an inlined buffer, by column id; empty when unknown
 std::map<int64_t, std::map<std::string, std::string>> InlinedBufferStatistics(const std::string &path);

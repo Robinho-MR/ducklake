@@ -1175,8 +1175,14 @@ int64_t DuckLakeTransaction::ResolveSnapshot(Context &context, const std::string
 		if (type == LogicalTypeId::TIMESTAMP_TZ || type == LogicalTypeId::VARCHAR) {
 			time = SQLString(value.ToText()) + "::TIMESTAMPTZ";
 		} else {
-			auto time_zone = context.GetConfig().GetOption("TimeZone").value.ToText();
-			time = "timezone(" + SQLString(time_zone) + ", " + SQLString(value.ToText()) + "::TIMESTAMP)";
+			// without ICU there is no TimeZone setting, and times are UTC
+			auto time_zone = context.GetConfig().TryGetOption("TimeZone");
+			if (time_zone && !time_zone->value.IsNull()) {
+				time = "timezone(" + SQLString(time_zone->value.ToText()) + ", " + SQLString(value.ToText()) +
+				       "::TIMESTAMP)";
+			} else {
+				time = SQLString(value.ToText()) + "::TIMESTAMP::TIMESTAMPTZ";
+			}
 		}
 		auto future = Query(context, "SELECT " + time + " > now()");
 		if (!future.empty() && !future[0][0].IsNull() && future[0][0].ToText() == "true") {
@@ -1578,9 +1584,12 @@ void DuckLakeTransaction::LoadFiles(Context &context, DLTableState &table) {
 		for (auto &file : table.files) {
 			by_id[file.id] = &file;
 		}
+		std::string exactness = database.SupportsV1_1() ? "min_is_exact, max_is_exact" : "NULL, NULL";
 		for (auto &row : Query(context, "SELECT data_file_id, column_id, min_value, max_value, "
 		                                "null_count, "
-		                                "contains_nan FROM "
+		                                "contains_nan, " +
+		                                    exactness +
+		                                    " FROM "
 		                                "{METADATA_CATALOG}.ducklake_file_column_stats WHERE "
 		                                "table_id = " +
 		                                    std::to_string(table.id))) {
@@ -1600,6 +1609,12 @@ void DuckLakeTransaction::LoadFiles(Context &context, DLTableState &table) {
 			}
 			if (!row[5].IsNull()) {
 				stats["contains_nan"] = GetText(row[5]);
+			}
+			if (!row[6].IsNull()) {
+				stats["min_is_exact"] = GetText(row[6]);
+			}
+			if (!row[7].IsNull()) {
+				stats["max_is_exact"] = GetText(row[7]);
 			}
 		}
 		std::set<int64_t> mapping_ids;
@@ -1747,6 +1762,11 @@ void DuckLakeTransaction::Commit(Context &context) {
 			conn->Execute("COMMIT").Drain();
 			if (has_changes) {
 				database.SetLastCommit(snapshot.id + 1);
+			}
+			if (catalog) {
+				for (auto &table : catalog->tables) {
+					RemoveObsoleteFiles(context, *table);
+				}
 			}
 			break;
 		} catch (std::exception &ex) {
@@ -2056,13 +2076,21 @@ bool DuckLakeTransaction::IsAppendOnly() const {
 
 void DuckLakeTransaction::RemoveUncommittedFiles(Context &context, DLTableState &table) {
 	for (auto &file : table.new_files) {
-		if (!file.inlined) {
+		if (!file.inlined && !file.external) {
 			RemoveWrittenFile(context, file.path);
 		}
 	}
 	for (auto &entry : table.new_deletes) {
 		RemoveWrittenFile(context, entry.second.path);
 	}
+	RemoveObsoleteFiles(context, table);
+}
+
+void DuckLakeTransaction::RemoveObsoleteFiles(Context &context, DLTableState &table) {
+	for (auto &path : table.obsolete_files) {
+		RemoveWrittenFile(context, path);
+	}
+	table.obsolete_files.clear();
 }
 
 void DuckLakeTransaction::RemoveAllUncommittedFiles(Context &context) {
@@ -2184,7 +2212,8 @@ static void WriteChangedColumns(std::string &sql, int64_t table_id, int64_t snap
 
 //! Widens ducklake_table_column_stats by the files a commit adds, as the original does. The first rows of a table
 //! create its rows; a column without one (added after the first rows) or with an unknown bound keeps it unknown.
-static std::string TableColumnStatsSQL(const DLTableState &table, const std::string &table_id, bool first_rows) {
+static std::string TableColumnStatsSQL(const DLTableState &table, const std::string &table_id, bool first_rows,
+                                       bool exactness) {
 	std::vector<std::map<int64_t, std::map<std::string, std::string>>> file_stats;
 	std::vector<int64_t> record_counts;
 	for (auto &file : table.new_files) {
@@ -2210,12 +2239,19 @@ static std::string TableColumnStatsSQL(const DLTableState &table, const std::str
 		    bounded ? "(" + ColumnBound::BoundSQL("list_max", bound.maxes, type) + ")" : "CAST(NULL AS " + type + ")";
 		auto new_null = !bound.null_known ? std::string("NULL") : bound.null_count > 0 ? "true" : "false";
 		auto where = " WHERE table_id = " + table_id + " AND column_id = " + std::to_string(column.id) + ";\n";
+		// whether the new bounds are attained exactly
+		auto min_exact = bounded ? ColumnBound::ExactSQL(new_min, bound.mins, bound.min_exact, type) : "NULL";
+		auto max_exact = bounded ? ColumnBound::ExactSQL(new_max, bound.maxes, bound.max_exact, type) : "NULL";
 		if (first_rows) {
 			sql += "DELETE FROM {METADATA_CATALOG}.ducklake_table_column_stats" + where;
 			sql += "INSERT INTO {METADATA_CATALOG}.ducklake_table_column_stats (table_id, column_id, contains_null, "
-			       "min_value, max_value) VALUES (" +
-			       table_id + ", " + std::to_string(column.id) + ", CAST(" + new_null + " AS BOOLEAN), " +
-			       new_min + "::VARCHAR, " + new_max + "::VARCHAR);\n";
+			       "min_value, max_value" +
+			       std::string(exactness ? ", min_is_exact, max_is_exact" : "") + ") VALUES (" + table_id + ", " +
+			       std::to_string(column.id) + ", CAST(" + new_null + " AS BOOLEAN), " + new_min + "::VARCHAR, " +
+			       new_max + "::VARCHAR" +
+			       (exactness ? ", CAST(" + min_exact + " AS BOOLEAN), CAST(" + max_exact + " AS BOOLEAN)"
+			                  : std::string()) +
+			       ");\n";
 			continue;
 		}
 		std::string set = "contains_null = CASE WHEN contains_null IS NULL OR CAST(" + new_null +
@@ -2226,6 +2262,17 @@ static std::string TableColumnStatsSQL(const DLTableState &table, const std::str
 			auto known = "min_value IS NULL OR max_value IS NULL OR TRY_CAST(min_value AS " + type +
 			             ") IS NULL OR TRY_CAST(max_value AS " + type + ") IS NULL OR " + new_min + " IS NULL OR " +
 			             new_max + " IS NULL";
+			if (exactness) {
+				// the exactness of the bound that wins, of both when they tie; SET reads the old values
+				auto old_min = "TRY_CAST(min_value AS " + type + ")";
+				auto old_max = "TRY_CAST(max_value AS " + type + ")";
+				set += ", min_is_exact = CASE WHEN " + known + " THEN NULL WHEN " + new_min + " < " + old_min +
+				       " THEN " + min_exact + " WHEN " + new_min + " = " + old_min + " THEN min_is_exact AND " +
+				       min_exact + " ELSE min_is_exact END";
+				set += ", max_is_exact = CASE WHEN " + known + " THEN NULL WHEN " + new_max + " > " + old_max +
+				       " THEN " + max_exact + " WHEN " + new_max + " = " + old_max + " THEN max_is_exact AND " +
+				       max_exact + " ELSE max_is_exact END";
+			}
 			set += ", min_value = CASE WHEN " + known + " THEN NULL ELSE least(TRY_CAST(min_value AS " + type + "), " +
 			       new_min + ")::VARCHAR END";
 			set += ", max_value = CASE WHEN " + known + " THEN NULL ELSE greatest(TRY_CAST(max_value AS " + type +
@@ -2510,7 +2557,7 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 			                                   "WHERE table_id = " +
 			                                       table_id);
 			int64_t next_row_id = row_id_start.empty() ? 0 : GetInt(row_id_start[0][0], 0);
-			sql += TableColumnStatsSQL(*table, table_id, next_row_id == 0);
+			sql += TableColumnStatsSQL(*table, table_id, next_row_id == 0, database.SupportsV1_1());
 			// the name maps of added files: one the table has already is reused
 			std::map<std::string, int64_t> name_maps;
 			for (auto &file : table->new_files) {
@@ -2599,13 +2646,19 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 				       "(data_file_id, table_id, begin_snapshot, "
 				       "end_snapshot, file_order, path, path_is_relative, file_format, "
 				       "record_count, "
-				       "file_size_bytes, footer_size, row_id_start, partition_id, mapping_id) "
+				       "file_size_bytes, footer_size, row_id_start, partition_id, mapping_id" +
+				       std::string(database.SupportsV1_1() ? ", row_group_count" : "") +
+				       ") "
 				       "VALUES (" +
 				       std::to_string(file.id) + ", " + table_id + ", " + snap + ", NULL, NULL, " + SQLString(stored) +
 				       ", " + (relative ? "true" : "false") + ", 'parquet', " + std::to_string(file.record_count) +
 				       ", " + std::to_string(file.file_size) + ", " + std::to_string(file.footer_size) + ", " +
 				       std::to_string(file.row_id_start) + ", " + partition_id + ", " +
-				       (file.mapping_id < 0 ? std::string("NULL") : std::to_string(file.mapping_id)) + ");\n";
+				       (file.mapping_id < 0 ? std::string("NULL") : std::to_string(file.mapping_id)) +
+				       (!database.SupportsV1_1()       ? std::string()
+				        : file.row_group_count < 0 ? std::string(", NULL")
+				                                   : ", " + std::to_string(file.row_group_count)) +
+				       ");\n";
 				if (file_partition >= 0) {
 					for (idx_t i = 0; i < file.partition_values.size(); i++) {
 						sql += "INSERT INTO "
@@ -2617,13 +2670,17 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 				for (auto &stats : file.column_statistics) {
 					auto &values = stats.second;
 					sql += "INSERT INTO {METADATA_CATALOG}.ducklake_file_column_stats "
-					       "(data_file_id, table_id, column_id, column_size_bytes, value_count, null_count, min_value, max_value, contains_nan, extra_stats) "
-					       "VALUES (" +
+					       "(data_file_id, table_id, column_id, column_size_bytes, value_count, null_count, min_value, max_value, contains_nan, extra_stats" +
+					       std::string(database.SupportsV1_1() ? ", min_is_exact, max_is_exact" : "") +
+					       ") VALUES (" +
 					       std::to_string(file.id) + ", " + table_id + ", " + std::to_string(stats.first) + ", " +
 					       StatText(values, "column_size_bytes", false) + ", " + StatText(values, "num_values", false) +
 					       ", " + StatText(values, "null_count", false) + ", " + StatText(values, "min", true) + ", " +
-					       StatText(values, "max", true) + ", " + StatText(values, "contains_nan", false) +
-					       ", NULL);\n";
+					       StatText(values, "max", true) + ", " + StatText(values, "contains_nan", false) + ", NULL" +
+					       (database.SupportsV1_1() ? ", " + StatText(values, "min_is_exact", false) + ", " +
+					                                      StatText(values, "max_is_exact", false)
+					                                : std::string()) +
+					       ");\n";
 				}
 			}
 			sql += "UPDATE {METADATA_CATALOG}.ducklake_table_stats SET record_count "
@@ -2664,11 +2721,15 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 				       "(delete_file_id, table_id, "
 				       "begin_snapshot, end_snapshot, data_file_id, path, "
 				       "path_is_relative, format, delete_count, "
-				       "file_size_bytes, footer_size) VALUES (" +
+				       "file_size_bytes, footer_size" +
+				       std::string(database.SupportsV1_1() ? ", row_group_count" : "") + ") VALUES (" +
 				       std::to_string(next_file_id++) + ", " + table_id + ", " + snap + ", NULL, " +
 				       std::to_string(file->second->id) + ", " + SQLString(stored) + ", " +
 				       (relative ? "true" : "false") + ", 'parquet', " + std::to_string(delete_file.delete_count) +
 				       ", " + std::to_string(delete_file.file_size) + ", " + std::to_string(delete_file.footer_size) +
+				       (!database.SupportsV1_1()             ? std::string()
+				        : delete_file.row_group_count < 0 ? std::string(", NULL")
+				                                          : ", " + std::to_string(delete_file.row_group_count)) +
 				       ");\n";
 			}
 		}
