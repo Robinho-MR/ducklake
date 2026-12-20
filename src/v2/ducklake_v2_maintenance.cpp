@@ -425,9 +425,18 @@ void DeleteOrphanedFilesBindReplace(TableFunction::BindReplaceInput &input) {
 		known.insert(ComparablePath(path));
 	}
 	std::vector<std::string> orphans;
+	// only files under the data path are the lake's to delete
+	auto data_path = ComparablePath(database.data_path);
+	if (!data_path.empty() && data_path.back() != '/') {
+		data_path += '/';
+	}
 	for (auto &row : listed) {
 		auto path = GetText(row[0]);
-		if (!known.count(ComparablePath(path))) {
+		auto comparable = ComparablePath(path);
+		if (data_path.size() <= 1 || comparable.rfind(data_path, 0) != 0) {
+			continue;
+		}
+		if (!known.count(comparable)) {
 			orphans.push_back(std::move(path));
 		}
 	}
