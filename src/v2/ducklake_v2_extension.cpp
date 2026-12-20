@@ -1,6 +1,7 @@
 #include "ducklake_v2.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <limits>
 
 namespace ducklake_v2 {
@@ -368,6 +369,74 @@ std::string NormalizeOption(Connection &conn, const std::string &option, const V
 
 namespace {
 
+//! The first GEOMETRY or VARIANT field of a column, whose bounds cannot be skipped
+const DLColumn *FindStatsUnsupportedField(const DLColumn &column) {
+	auto type = Lower(column.type);
+	if (type == "geometry" || type == "variant") {
+		return &column;
+	}
+	for (auto &child : column.children) {
+		if (auto result = FindStatsUnsupportedField(child)) {
+			return result;
+		}
+	}
+	return nullptr;
+}
+
+std::string Upper(std::string text) {
+	std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return std::toupper(c); });
+	return text;
+}
+
+//! The field ids of the columns a skip_stats_columns value names, which survive renames
+std::string ResolveSkippedStatsColumns(const DLTableState &table, const Value &value) {
+	std::vector<std::string> names;
+	if (value.IsNull()) {
+		return std::string();
+	}
+	if (value.GetLogicalType().GetTypeId() == LogicalTypeId::LIST) {
+		for (idx_t i = 0; i < value.GetChildCount(); i++) {
+			auto child = value.GetChild(i);
+			if (!child.IsNull()) {
+				names.push_back(child.ToText());
+			}
+		}
+	} else {
+		auto name = value.ToText();
+		if (!name.empty()) {
+			names.push_back(std::move(name));
+		}
+	}
+	std::string result;
+	std::set<int64_t> seen;
+	for (auto &name : names) {
+		auto lower = Lower(name);
+		auto column = std::find_if(table.columns.begin(), table.columns.end(),
+		                           [&](const DLColumn &entry) { return Lower(entry.name) == lower; });
+		if (column == table.columns.end()) {
+			throw BinderException("Column \"" + name + "\" does not exist in table \"" + table.name + "\"");
+		}
+		if (auto unsupported = FindStatsUnsupportedField(*column)) {
+			if (unsupported == &*column) {
+				throw NotImplementedException("Statistics cannot be skipped for " + Upper(column->type) + " columns");
+			}
+			throw NotImplementedException("Statistics cannot be skipped for column \"" + column->name +
+			                              "\" - it contains a " + Upper(unsupported->type) + " field (\"" +
+			                              unsupported->name + "\")");
+		}
+		for (auto &field : table.partition) {
+			if (field.column_id == column->id) {
+				throw InvalidInputException("Statistics cannot be skipped for partition column \"" + column->name +
+				                            "\"");
+			}
+		}
+		if (seen.insert(column->id).second) {
+			result += (result.empty() ? "" : ",") + std::to_string(column->id);
+		}
+	}
+	return result;
+}
+
 //! Writes the option to the metadata right away, outside of the transaction
 void SetOptionBindReplace(TableFunction::BindReplaceInput &input) {
 	auto &context = input.GetContext();
@@ -386,6 +455,19 @@ void SetOptionBindReplace(TableFunction::BindReplaceInput &input) {
 	auto schema = NamedArgument(input, "schema", true);
 	auto conn = context.Connect();
 	auto stored = NormalizeOption(conn, option, value);
+	if (option == "skip_stats_columns") {
+		if (!table) {
+			throw InvalidInputException("The 'skip_stats_columns' option can only be set for a specific table - pass "
+			                            "table_name");
+		}
+		auto &transaction = database.GetTransaction(context, false).Cast<DuckLakeTransaction>();
+		auto &catalog = transaction.GetCatalog(context);
+		auto schema_state = catalog.FindSchema(schema.value_or("main"));
+		auto table_state = schema_state ? catalog.FindTable(*schema_state, *table) : nullptr;
+		if (table_state) {
+			stored = ResolveSkippedStatsColumns(*table_state, value);
+		}
+	}
 	if ((schema || table) && (option == "expire_older_than" || option == "delete_older_than")) {
 		throw InvalidInputException("The '" + option +
 		                            "' option can only be set globally, not for a "
@@ -424,7 +506,8 @@ void SetOptionBindReplace(TableFunction::BindReplaceInput &input) {
 	conn.Execute("BEGIN TRANSACTION").Drain();
 	try {
 		conn.Execute(database.Format("DELETE FROM {METADATA_CATALOG}.ducklake_metadata WHERE " + match)).Drain();
-		if (!value.IsNull()) {
+		// a NULL list of columns clears skip_stats_columns
+		if (!value.IsNull() || option == "skip_stats_columns") {
 			conn.Execute(database.Format("INSERT INTO {METADATA_CATALOG}.ducklake_metadata VALUES (" +
 			                             SQLString(option) + ", " + SQLString(stored) + ", " + scope + ", " + scope_id +
 			                             ")"))

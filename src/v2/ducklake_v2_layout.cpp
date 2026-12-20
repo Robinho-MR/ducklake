@@ -302,6 +302,12 @@ std::vector<DLPartitionField> ParsePartitionKeys(const std::vector<std::string> 
 				field.transform = "bucket(" + std::to_string(bucket_count) + ")";
 				column_name = *column;
 			} else {
+				if (name == "cast" || name == "try_cast") {
+					throw NotImplementedException("Unsupported partition key " + key +
+					                              " - only identity columns and "
+					                              "year/month/day/hour/epoch_year/epoch_month/epoch_day/epoch_hour/"
+					                              "bucket are supported");
+				}
 				if (!IsTransformName(name)) {
 					throw NotImplementedException("Unsupported partition function " + name +
 					                              " - only year, month, day, hour, epoch_year, epoch_month, "

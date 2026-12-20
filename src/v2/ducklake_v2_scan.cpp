@@ -25,6 +25,8 @@ struct ScanFile {
 	std::optional<int64_t> snapshot_id;
 	//! For a file added without the field ids of the table: the field id of each of its columns, by quoted path
 	std::map<std::string, int64_t> field_ids;
+	//! The value of each column read from a hive partition of the path, by column name; nothing for NULL
+	std::map<std::string, std::optional<std::string>> hive_values;
 	//! Whether the bounds of the column statistics are those of the rows the scan reads from the file
 	bool column_statistics_exact = false;
 	//! Whether the file is of the transaction: its rows are not in the committed table statistics
@@ -80,18 +82,26 @@ void ScanExec(TableFunction::ExecInput &input) {
 			}
 			fields.emplace_back("column_statistics", Value::CreateMap(factory, columns));
 		}
-		auto bigint = [&](const std::optional<int64_t> &value) {
-			return value ? Value::Create(factory, *value) : Value::CreateNull(factory, factory.ParseType("BIGINT"));
+		// as text, which the scan casts to the type of each column
+		auto text = [&](const std::optional<std::string> &value) {
+			return value ? Value::Create(factory, varchar_t(*value))
+			             : Value::CreateNull(factory, factory.ParseType("VARCHAR"));
+		};
+		auto number = [&](const std::optional<int64_t> &value) {
+			return text(value ? std::optional<std::string>(std::to_string(*value)) : std::nullopt);
 		};
 		std::vector<std::pair<Value, Value>> column_values;
 		if (data.row_id) {
-			column_values.emplace_back(Value::Create(factory, varchar_t("rowid")), bigint(file.row_id_start));
+			column_values.emplace_back(Value::Create(factory, varchar_t("rowid")), number(file.row_id_start));
 		}
 		if (data.snapshot_id) {
-			column_values.emplace_back(Value::Create(factory, varchar_t("snapshot_id")), bigint(file.snapshot_id));
+			column_values.emplace_back(Value::Create(factory, varchar_t("snapshot_id")), number(file.snapshot_id));
+		}
+		for (auto &entry : file.hive_values) {
+			column_values.emplace_back(Value::Create(factory, varchar_t(entry.first)), text(entry.second));
 		}
 		fields.emplace_back("column_values", column_values.empty()
-		                                         ? Value::CreateNull(factory, factory.ParseType("MAP(VARCHAR, BIGINT)"))
+		                                         ? Value::CreateNull(factory, factory.ParseType("MAP(VARCHAR, VARCHAR)"))
 		                                         : Value::CreateMap(factory, column_values));
 		if (file.field_ids.empty()) {
 			fields.emplace_back("field_ids", Value::CreateNull(factory, factory.ParseType("MAP(VARCHAR, INTEGER)")));
@@ -197,7 +207,7 @@ TableFunction MakeScanFunction(Factory &factory) {
 	                       factory.ParseType(std::string("STRUCT(filename VARCHAR, row_count UBIGINT, filter_query "
 	                                                     "VARCHAR, column_statistics ") +
 	                                         COLUMN_STATISTICS_TYPE +
-	                                         ", column_values MAP(VARCHAR, BIGINT), field_ids "
+	                                         ", column_values MAP(VARCHAR, VARCHAR), field_ids "
 	                                         "MAP(VARCHAR, INTEGER), replace_field_ids BOOLEAN, "
 	                                         "column_statistics_exact BOOLEAN)"));
 	function.SetInitGlobalCallback(ScanInitGlobal);
@@ -460,7 +470,28 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 			}
 			scan_file.snapshot_id = file.begin_snapshot;
 		}
+		std::optional<std::map<std::string, std::string>> hive_partitions;
 		for (auto &entry : file.name_map) {
+			if (entry.first.size() == 2 && entry.first[0] == HIVE_NAME_MAP_MARKER) {
+				auto column = std::find_if(state->columns.begin(), state->columns.end(),
+				                           [&](const DLColumn &c) { return c.id == entry.second; });
+				if (column == state->columns.end()) {
+					continue;
+				}
+				if (!hive_partitions) {
+					hive_partitions = ParseHivePartitions(file.path);
+				}
+				auto &key = entry.first[1];
+				auto value = hive_partitions->find(key);
+				if (value == hive_partitions->end()) {
+					throw InvalidInputException("Column \"" + key +
+					                            "\" should have been read from hive partitions - but it was not "
+					                            "found in filename \"" +
+					                            file.path + "\"");
+				}
+				scan_file.hive_values[column->name] = HivePartitionValue(value->second, column->type == "varchar");
+				continue;
+			}
 			std::string path;
 			for (auto &component : entry.first) {
 				path += (path.empty() ? "" : ".") + SQLIdentifier(component);
@@ -843,6 +874,7 @@ public:
 			               &*held);
 		}
 		std::lock_guard<std::mutex> guard(transaction.lock);
+		transaction.NoteWrittenFiles(files);
 		state->new_files.insert(state->new_files.end(), files.begin(), files.end());
 		input.SetRowCount(row_count);
 	}
@@ -926,6 +958,7 @@ idx_t WriteDeletes(DuckLakeTransaction &transaction, Context &context, DLTableSt
 			if (!replaced_delete.empty()) {
 				state.obsolete_files.push_back(replaced_delete);
 			}
+			transaction.NoteWrittenFile(delete_file.path);
 			state.new_deletes[entry.first] = delete_file;
 			state.deleted_from = true;
 			continue;
@@ -956,6 +989,7 @@ idx_t WriteDeletes(DuckLakeTransaction &transaction, Context &context, DLTableSt
 		if (!replaced_delete.empty()) {
 			state.obsolete_files.push_back(replaced_delete);
 		}
+		transaction.NoteWrittenFile(delete_file.path);
 		state.new_deletes[entry.first] = delete_file;
 		state.deleted_from = true;
 	}
@@ -1103,6 +1137,7 @@ public:
 			AddInlinedRows(transaction, context, *state, inlined_select, true, nullptr);
 		}
 		std::lock_guard<std::mutex> guard(transaction.lock);
+		transaction.NoteWrittenFiles(files);
 		state->new_files.insert(state->new_files.end(), files.begin(), files.end());
 		input.SetRowCount(row_count);
 	}

@@ -87,6 +87,18 @@ struct DLColumn {
 //! Whether a top-level column has the name, case-insensitively
 bool HasColumnNamed(const std::vector<DLColumn> &columns, const std::string &name);
 
+//! The field ids a skip_stats_columns value names, with their nested fields; unusable entries are ignored
+std::set<int64_t> SkippedStatsFields(const std::string &option, const std::vector<DLColumn> &columns);
+//! The key=value directories of a path, the first of a key winning
+std::map<std::string, std::string> ParseHivePartitions(const std::string &path);
+//! The value of a hive partition directory, unescaped; nothing for NULL
+std::optional<std::string> HivePartitionValue(const std::string &text, bool is_varchar);
+//! The first component of a name map path for a column read from a hive partition of the file path: the second
+//! component is the key
+constexpr const char *HIVE_NAME_MAP_MARKER = "\x01hive";
+//! Drops the bounds of the skipped fields from file statistics, keeping their counts
+void StripSkippedStats(std::map<int64_t, std::map<std::string, std::string>> &stats, const std::set<int64_t> &skipped);
+
 //! Builds a column of a new table from its DuckDB type, numbering it and its
 //! nested fields from next_id
 DLColumn MakeColumn(const std::string &name, const LogicalType &type, int64_t &next_id);
@@ -450,6 +462,11 @@ public:
 	void RemoveUncommittedFiles(Context &context, DLTableState &table);
 	//! Removes the files the transaction wrote and replaced
 	void RemoveObsoleteFiles(Context &context, DLTableState &table);
+	//! Records a file the transaction wrote or added, which an orphan cleanup keeps while the transaction is open
+	void NoteWrittenFiles(const std::vector<DLFile> &files);
+	void NoteWrittenFile(const std::string &path);
+	//! The fields whose bounds the skip_stats_columns option of a committed table leaves out
+	std::set<int64_t> GetSkippedStatsFields(Context &context, const DLTableState &table);
 
 	DuckLakeDatabase &database;
 	bool read_only;
@@ -463,6 +480,11 @@ public:
 	std::set<int64_t> flushed_tables;
 	//! Names the buffers of the inlined file system this transaction made
 	std::string inlined_key;
+	//! The author, message and extra info set_commit_message gave the snapshot of the commit
+	bool commit_info_set = false;
+	std::optional<std::string> commit_author;
+	std::optional<std::string> commit_message;
+	std::optional<std::string> commit_extra_info;
 
 	//! Runs one statement on the metadata in the transaction, which reads the collection as a table named `name`
 	std::vector<std::vector<Value>> QueryWithCollection(Context &context, const std::string &sql,
@@ -511,6 +533,7 @@ public:
 	VirtualSchemaEntry &CreateSchema(SchemaCreateInput &input) override;
 	void DropSchema(VirtualSchemaEntry &schema, SchemaDropInput &input) override;
 	void OnDetach(Context &context) override;
+	void Checkpoint(Context &context, bool force) override;
 
 	//! The query with {METADATA_CATALOG} replaced by the metadata catalog (and
 	//! schema)
@@ -521,6 +544,11 @@ public:
 
 	std::mutex last_commit_lock;
 	std::optional<int64_t> last_commit;
+	//! The open transactions, and the files each wrote or added
+	std::mutex transactions_lock;
+	std::map<const DuckLakeTransaction *, std::set<std::string>> written_files;
+	//! The files open transactions wrote or added
+	std::vector<std::string> GetWrittenFiles();
 	//! The DuckLake attached under a name
 	static DuckLakeDatabase &Find(Context &context, const std::string &name);
 

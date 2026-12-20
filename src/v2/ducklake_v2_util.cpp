@@ -266,3 +266,114 @@ std::string ReplaceText(std::string text, const std::string &from, const std::st
 }
 
 } // namespace ducklake_v2
+
+namespace ducklake_v2 {
+
+static void AddFieldAndChildren(const DLColumn &column, std::set<int64_t> &result) {
+	result.insert(column.id);
+	for (auto &child : column.children) {
+		AddFieldAndChildren(child, result);
+	}
+}
+
+static const DLColumn *FindFieldById(const std::vector<DLColumn> &columns, int64_t id) {
+	for (auto &column : columns) {
+		if (column.id == id) {
+			return &column;
+		}
+		if (auto child = FindFieldById(column.children, id)) {
+			return child;
+		}
+	}
+	return nullptr;
+}
+
+std::set<int64_t> SkippedStatsFields(const std::string &option, const std::vector<DLColumn> &columns) {
+	std::set<int64_t> result;
+	idx_t start = 0;
+	while (start <= option.size()) {
+		auto end = option.find(',', start);
+		if (end == std::string::npos) {
+			end = option.size();
+		}
+		auto entry = option.substr(start, end - start);
+		start = end + 1;
+		auto first = entry.find_first_not_of(" \t");
+		auto last = entry.find_last_not_of(" \t");
+		if (first == std::string::npos) {
+			continue;
+		}
+		entry = entry.substr(first, last - first + 1);
+		// unusable entries are ignored
+		if (entry.empty() || entry.size() > 18 || entry.find_first_not_of("0123456789") != std::string::npos) {
+			continue;
+		}
+		if (auto field = FindFieldById(columns, std::stoll(entry))) {
+			AddFieldAndChildren(*field, result);
+		}
+	}
+	return result;
+}
+
+void StripSkippedStats(std::map<int64_t, std::map<std::string, std::string>> &stats, const std::set<int64_t> &skipped) {
+	for (auto &entry : stats) {
+		if (!skipped.count(entry.first)) {
+			continue;
+		}
+		for (auto name : {"min", "max", "contains_nan", "min_is_exact", "max_is_exact"}) {
+			entry.second.erase(name);
+		}
+	}
+}
+
+} // namespace ducklake_v2
+
+namespace ducklake_v2 {
+
+std::map<std::string, std::string> ParseHivePartitions(const std::string &path) {
+	idx_t partition_start = 0;
+	idx_t equality_sign = 0;
+	bool candidate = true;
+	std::map<std::string, std::string> result;
+	for (idx_t c = 0; c < path.size(); c++) {
+		if (path[c] == '?' || path[c] == '\n') {
+			candidate = false;
+		}
+		if (path[c] == '\\' || path[c] == '/') {
+			if (candidate && equality_sign > partition_start) {
+				result.emplace(path.substr(partition_start, equality_sign - partition_start),
+				               path.substr(equality_sign + 1, c - equality_sign - 1));
+			}
+			partition_start = c + 1;
+			candidate = true;
+		} else if (path[c] == '=') {
+			if (equality_sign > partition_start) {
+				candidate = false;
+			}
+			equality_sign = c;
+		}
+	}
+	return result;
+}
+
+std::optional<std::string> HivePartitionValue(const std::string &text, bool is_varchar) {
+	if (text == "__HIVE_DEFAULT_PARTITION__") {
+		return std::nullopt;
+	}
+	if (!is_varchar && (text.empty() || Lower(text) == "null")) {
+		return std::nullopt;
+	}
+	std::string result;
+	for (idx_t i = 0; i < text.size(); i++) {
+		if (text[i] == '%' && i + 2 < text.size() && isxdigit(static_cast<unsigned char>(text[i + 1])) &&
+		    isxdigit(static_cast<unsigned char>(text[i + 2]))) {
+			result += static_cast<char>(std::stoi(text.substr(i + 1, 2), nullptr, 16));
+			i += 2;
+		} else {
+			result += text[i];
+		}
+	}
+	return result;
+}
+
+} // namespace ducklake_v2

@@ -313,28 +313,165 @@ void ExpireSnapshotsBindReplace(TableFunction::BindReplaceInput &input) {
 	input.ReplaceWithQuery(database.Format(SnapshotsSQL(snapshots)));
 }
 
-void CleanupOldFilesBindReplace(TableFunction::BindReplaceInput &input) {
-	auto &context = input.GetContext();
-	auto &database = DuckLakeDatabase::Find(context, CatalogArgument(input));
+//! The cut-off of a cleanup function as SQL, empty for every file: older_than, else delete_older_than unless
+//! cleanup_all
+std::string CleanupCutoff(TableFunction::BindReplaceInput &input, MetadataWriter &writer, const std::string &name) {
 	CheckNotNull(input, "dry_run", "boolean");
 	CheckNotNull(input, "cleanup_all", "boolean");
 	CheckNotNull(input, "older_than", "timestamp");
-	auto dry_run = NamedBool(input, "dry_run");
 	auto cleanup_all = NamedBool(input, "cleanup_all");
 	auto older_than = NamedValue(input, "older_than");
-	MetadataWriter writer(context, database);
 	auto default_older_than = GetOption(writer, "delete_older_than").value_or("2 days");
 	if ((cleanup_all && older_than) || (!cleanup_all && !older_than && default_older_than.empty())) {
-		throw InvalidInputException("ducklake_cleanup_old_files: either cleanup_all OR older_than must be "
-		                            "specified.\n"
-		                            "You can also set a default value for file deletion via e.g., CALL "
-		                            "ducklake.set_option('delete_older_than', '1 week');");
+		throw InvalidInputException(name + ": either cleanup_all OR older_than must be "
+		                                   "specified.\n"
+		                                   "You can also set a default value for file deletion via e.g., CALL "
+		                                   "ducklake.set_option('delete_older_than', '1 week');");
 	}
-	std::string filter;
 	if (older_than) {
-		filter = " WHERE schedule_start < " + older_than->ToSQLString();
-	} else if (!cleanup_all) {
-		filter = " WHERE schedule_start < " + OlderThanSQL(default_older_than);
+		return older_than->ToSQLString();
+	}
+	if (!cleanup_all) {
+		return OlderThanSQL(default_older_than);
+	}
+	return std::string();
+}
+
+void ReplaceWithPaths(TableFunction::BindReplaceInput &input, const std::vector<std::string> &paths) {
+	if (paths.empty()) {
+		input.ReplaceWithQuery("SELECT NULL::VARCHAR AS path WHERE false");
+		return;
+	}
+	std::string list;
+	for (auto &path : paths) {
+		list += (list.empty() ? "" : ", ") + SQLString(path);
+	}
+	input.ReplaceWithQuery("SELECT unnest([" + list + "]::VARCHAR[]) AS path");
+}
+
+//! A path as the orphan cleanup compares them: local paths lexically normalized, remote ones by authority and
+//! path, so that differently spelled paths to a file match
+std::string ComparablePath(std::string path) {
+	std::replace(path.begin(), path.end(), '\\', '/');
+	auto scheme = path.find("://");
+	if (scheme != std::string::npos && path.rfind("file://", 0) != 0) {
+		auto start = scheme + 3;
+		auto query = path.find('?', start);
+		return path.substr(start, query == std::string::npos ? std::string::npos : query - start);
+	}
+	if (path.rfind("file://", 0) == 0) {
+		path = path.substr(7);
+	}
+	bool absolute = !path.empty() && path[0] == '/';
+	std::vector<std::string> parts;
+	idx_t start = 0;
+	while (start <= path.size()) {
+		auto end = path.find('/', start);
+		if (end == std::string::npos) {
+			end = path.size();
+		}
+		auto part = path.substr(start, end - start);
+		start = end + 1;
+		if (part.empty() || part == ".") {
+			continue;
+		}
+		if (part == ".." && !parts.empty() && parts.back() != "..") {
+			parts.pop_back();
+			continue;
+		}
+		parts.push_back(part);
+	}
+	std::string result = absolute ? "/" : "";
+	for (idx_t i = 0; i < parts.size(); i++) {
+		result += (i == 0 ? "" : "/") + parts[i];
+	}
+	return result;
+}
+
+void DeleteOrphanedFilesBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto &database = DuckLakeDatabase::Find(context, CatalogArgument(input));
+	auto dry_run = NamedBool(input, "dry_run");
+	MetadataWriter writer(context, database);
+	auto cutoff = CleanupCutoff(input, writer, "ducklake_delete_orphaned_files");
+	// orphans belong to no table, so only the global auto_compact option turns their cleanup off
+	auto auto_compact = GetOption(writer, "auto_compact");
+	if (auto_compact && Lower(*auto_compact) == "false") {
+		ReplaceWithPaths(input, {});
+		return;
+	}
+	// the files of open transactions, collected before the metadata read and again after the listing
+	std::set<std::string> known;
+	for (auto &path : database.GetWrittenFiles()) {
+		known.insert(ComparablePath(path));
+	}
+	auto file_paths = [&](const std::string &file_table) {
+		return "SELECT " + FilePathSQL(database.data_path, "f") + " FROM {METADATA_CATALOG}." + file_table +
+		       " f JOIN " + LATEST_TABLES + " t ON t.table_id = f.table_id JOIN " + LATEST_SCHEMAS +
+		       " s ON s.schema_id = t.schema_id";
+	};
+	auto known_rows = writer.Query(file_paths("ducklake_data_file") + " UNION ALL " + file_paths("ducklake_delete_file") +
+	                               " UNION ALL SELECT CASE WHEN path_is_relative IS DISTINCT FROM false THEN " +
+	                               SQLString(database.data_path) +
+	                               " || path ELSE path END FROM {METADATA_CATALOG}.ducklake_files_scheduled_for_deletion");
+	for (auto &row : known_rows) {
+		known.insert(ComparablePath(GetText(row[0])));
+	}
+	auto listed = writer.Query("SELECT filename FROM read_blob(" + SQLString(database.data_path + "**") +
+	                           ") WHERE (suffix(filename, '.parquet') OR suffix(filename, '.puffin'))" +
+	                           (cutoff.empty() ? std::string() : " AND last_modified < " + cutoff) +
+	                           " ORDER BY filename");
+	for (auto &path : database.GetWrittenFiles()) {
+		known.insert(ComparablePath(path));
+	}
+	std::vector<std::string> orphans;
+	for (auto &row : listed) {
+		auto path = GetText(row[0]);
+		if (!known.count(ComparablePath(path))) {
+			orphans.push_back(std::move(path));
+		}
+	}
+	if (!dry_run) {
+		auto fs = context.GetFileSystem();
+		for (auto &path : orphans) {
+			fs.Remove(path);
+		}
+	}
+	ReplaceWithPaths(input, orphans);
+}
+
+//! Sets the author, message and extra info of the snapshot the transaction commits
+void SetCommitMessageBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto &database = DuckLakeDatabase::Find(context, CatalogArgument(input));
+	auto &transaction = database.GetTransaction(context, false).Cast<DuckLakeTransaction>();
+	auto text = [&](idx_t index) -> std::optional<std::string> {
+		auto value = input.GetConstantArgument(index);
+		if (value.IsNull()) {
+			return std::nullopt;
+		}
+		return value.ToText();
+	};
+	auto extra_info = NamedArgument(input, "extra_info", true);
+	{
+		std::lock_guard<std::mutex> guard(transaction.lock);
+		transaction.commit_info_set = true;
+		transaction.commit_author = text(1);
+		transaction.commit_message = text(2);
+		transaction.commit_extra_info = extra_info;
+	}
+	input.ReplaceWithQuery("SELECT true AS Success WHERE false");
+}
+
+void CleanupOldFilesBindReplace(TableFunction::BindReplaceInput &input) {
+	auto &context = input.GetContext();
+	auto &database = DuckLakeDatabase::Find(context, CatalogArgument(input));
+	auto dry_run = NamedBool(input, "dry_run");
+	MetadataWriter writer(context, database);
+	auto cutoff = CleanupCutoff(input, writer, "ducklake_cleanup_old_files");
+	std::string filter;
+	if (!cutoff.empty()) {
+		filter = " WHERE schedule_start < " + cutoff;
 	}
 	auto rows = writer.Query("SELECT data_file_id, CASE WHEN path_is_relative THEN " + SQLString(database.data_path) +
 	                         " || path ELSE path END AS path FROM "
@@ -1452,10 +1589,16 @@ struct AddedColumn {
 
 class AddFilesMapper {
 public:
-	AddFilesMapper(const DLTableState &table, const std::string &path, bool allow_missing, bool ignore_extra)
-	    : table(table), path(path), allow_missing(allow_missing), ignore_extra(ignore_extra) {
+	AddFilesMapper(const DLTableState &table, const std::string &path, bool allow_missing, bool ignore_extra,
+	               const std::map<std::string, std::string> &hive_partitions,
+	               const std::map<int64_t, std::string> &identity_keys)
+	    : table(table), path(path), allow_missing(allow_missing), ignore_extra(ignore_extra),
+	      hive_partitions(hive_partitions), identity_keys(identity_keys) {
 		CollectIds(table.columns);
 	}
+
+	//! The top-level columns read from a hive partition of the path, with their key
+	std::vector<std::pair<const DLColumn *, std::string>> hive_columns;
 
 	void MapColumns(const std::vector<ParquetElement> &elements, const std::vector<DLColumn> &columns,
 	                const std::vector<std::string> &parent) {
@@ -1475,10 +1618,12 @@ public:
 				                            "\"\n* Set ignore_extra_columns => true to add the file anyway");
 			}
 			found.insert(&*column);
-			MapColumn(element, *column, parent);
+			if (!TryMapHive(*column, parent)) {
+				MapColumn(element, *column, parent);
+			}
 		}
 		for (auto &column : columns) {
-			if (found.count(&column)) {
+			if (found.count(&column) || TryMapHive(column, parent)) {
 				continue;
 			}
 			if (!allow_missing) {
@@ -1492,6 +1637,23 @@ public:
 	std::vector<AddedColumn> mapped;
 
 private:
+	//! Hive partitions only name top-level columns: by their name, or by the key of their identity partition
+	bool TryMapHive(const DLColumn &column, const std::vector<std::string> &parent) {
+		if (!parent.empty()) {
+			return false;
+		}
+		auto identity = identity_keys.find(column.id);
+		auto key = identity == identity_keys.end() ? column.name : identity->second;
+		if (!hive_partitions.count(key)) {
+			return false;
+		}
+		if (!column.children.empty()) {
+			throw InvalidInputException("Type \"" + column.DuckDBType() + "\" is not supported for hive partitioning");
+		}
+		hive_columns.emplace_back(&column, key);
+		return true;
+	}
+
 	void MapColumn(const ParquetElement &element, const DLColumn &column, const std::vector<std::string> &parent) {
 		auto column_path = parent;
 		column_path.push_back(element.name);
@@ -1539,11 +1701,27 @@ private:
 	const std::string &path;
 	bool allow_missing;
 	bool ignore_extra;
+	const std::map<std::string, std::string> &hive_partitions;
+	const std::map<int64_t, std::string> &identity_keys;
 	std::set<int64_t> live_ids;
 };
 
+//! The value of a hive partition cast to a type, as text; nothing for NULL
+std::optional<std::string> CastHiveValue(Connection &conn, const std::string &key, const std::optional<std::string> &value,
+                                         const std::string &type) {
+	if (!value) {
+		return std::nullopt;
+	}
+	auto rows = FetchAll(conn.Execute("SELECT TRY_CAST(" + SQLString(*value) + " AS " + type + ")::VARCHAR"));
+	if (rows.empty() || rows[0][0].IsNull()) {
+		throw InvalidInputException("Unable to cast '" + *value + "' (from hive partition column '" + Upper(key) +
+		                            "') to: '" + type + "'");
+	}
+	return GetText(rows[0][0]);
+}
+
 DLFile AddedFile(Connection &conn, const DLTableState &table, const std::string &path, bool allow_missing,
-                 bool ignore_extra, bool exactness) {
+                 bool ignore_extra, bool exactness, bool hive_partitioning) {
 	DLFile file;
 	file.path = path;
 	file.external = true;
@@ -1569,8 +1747,70 @@ DLFile AddedFile(Connection &conn, const DLTableState &table, const std::string 
 	for (auto &child : root.children) {
 		child = ReaderElement(std::move(child));
 	}
-	AddFilesMapper mapper(table, path, allow_missing, ignore_extra);
+	std::map<std::string, std::string> hive_partitions;
+	if (hive_partitioning) {
+		hive_partitions = ParseHivePartitions(path);
+	}
+	std::vector<std::string> key_names;
+	std::map<int64_t, std::string> identity_keys;
+	if (!table.partition.empty()) {
+		key_names = PartitionKeyNames(table.partition, table.columns);
+		for (idx_t i = 0; i < table.partition.size(); i++) {
+			if (table.partition[i].transform == "identity") {
+				identity_keys.emplace(table.partition[i].column_id, key_names[i]);
+			}
+		}
+	}
+	AddFilesMapper mapper(table, path, allow_missing, ignore_extra, hive_partitions, identity_keys);
 	mapper.MapColumns(root.children, table.columns, {});
+	// a column read from a hive partition has one value in every row
+	std::map<int64_t, std::optional<std::string>> hive_values;
+	for (auto &entry : mapper.hive_columns) {
+		auto &column = *entry.first;
+		auto &key = entry.second;
+		auto value = CastHiveValue(conn, key, HivePartitionValue(hive_partitions[key], column.type == "varchar"),
+		                           column.DuckDBType());
+		if (!value && !column.nulls_allowed && file.record_count > 0) {
+			throw Exception(DUCKDB_V2_ERROR_DATABASE_CONSTRAINT,
+			                "NOT NULL constraint failed: " + table.name + "." + column.name);
+		}
+		hive_values[column.id] = value;
+		file.name_map.emplace_back(std::vector<std::string> {HIVE_NAME_MAP_MARKER, key}, column.id);
+	}
+	if (!table.partition.empty()) {
+		bool invalid = false;
+		for (idx_t i = 0; i < table.partition.size() && !invalid; i++) {
+			auto &field = table.partition[i];
+			auto entry = hive_partitions.find(key_names[i]);
+			if (entry == hive_partitions.end()) {
+				invalid = true;
+				break;
+			}
+			if (field.transform == "identity") {
+				auto value = hive_values.find(field.column_id);
+				if (value == hive_values.end()) {
+					invalid = true;
+					break;
+				}
+				file.partition_values.push_back(value->second);
+				continue;
+			}
+			auto bucket = StartsWith(field.transform, "bucket(");
+			auto value = CastHiveValue(conn, key_names[i], HivePartitionValue(entry->second, false),
+			                           bucket ? "INTEGER" : "BIGINT");
+			if (bucket && value) {
+				auto count = std::stoll(field.transform.substr(7));
+				auto number = std::stoll(*value);
+				invalid = number < 0 || number >= count;
+			}
+			file.partition_values.push_back(value);
+		}
+		if (invalid) {
+			throw InvalidInputException("File \"" + path +
+			                            "\" contains an invalid partition value for the table configuration.");
+		}
+		file.partition_id = table.WritePartitionId();
+	}
 	// the statistics of the leaves, combined over the row groups
 	std::string stats_sql;
 	std::vector<const AddedColumn *> leaves;
@@ -1636,6 +1876,16 @@ DLFile AddedFile(Connection &conn, const DLTableState &table, const std::string 
 			}
 		}
 	}
+	for (auto &entry : hive_values) {
+		auto &values = file.column_statistics[entry.first];
+		values.clear();
+		values["num_values"] = std::to_string(file.record_count);
+		values["null_count"] = entry.second ? "0" : std::to_string(file.record_count);
+		if (entry.second) {
+			values["min"] = *entry.second;
+			values["max"] = *entry.second;
+		}
+	}
 	// a NOT NULL column the footer has no null count for is read
 	for (auto &added : mapper.mapped) {
 		if (added.path.size() != 1 || added.column->nulls_allowed) {
@@ -1684,6 +1934,7 @@ void AddDataFilesBindReplace(TableFunction::BindReplaceInput &input) {
 	CheckNotNull(input, "hive_partitioning", "boolean");
 	auto allow_missing = NamedBool(input, "allow_missing");
 	auto ignore_extra = NamedBool(input, "ignore_extra_columns");
+	auto hive_partitioning = NamedBool(input, "hive_partitioning");
 	auto &transaction = database.GetTransaction(context, true).Cast<DuckLakeTransaction>();
 	transaction.CheckWritable("add data files");
 	auto &catalog = transaction.GetCatalog(context);
@@ -1715,12 +1966,14 @@ void AddDataFilesBindReplace(TableFunction::BindReplaceInput &input) {
 			if (!seen.insert(file_path).second) {
 				continue;
 			}
-			files.push_back(AddedFile(conn, *table, file_path, allow_missing, ignore_extra, database.SupportsV1_1()));
+			files.push_back(AddedFile(conn, *table, file_path, allow_missing, ignore_extra, database.SupportsV1_1(),
+			                          hive_partitioning));
 		}
 	}
 	{
 		std::lock_guard<std::mutex> guard(transaction.lock);
 		for (auto &file : files) {
+			transaction.NoteWrittenFile(file.path);
 			if (file.record_count > 0) {
 				table->new_files.push_back(std::move(file));
 			}
@@ -1943,6 +2196,10 @@ void RegisterMaintenanceFunctions(Extension &extension, Factory &factory) {
 	RegisterBindReplace(extension, factory, "ducklake_expire_snapshots", ExpireSnapshotsBindReplace, 1,
 	                    {"older_than TIMESTAMPTZ=-infinity", "versions BIGINT[]", "dry_run BOOLEAN=false"});
 	RegisterBindReplace(extension, factory, "ducklake_cleanup_old_files", CleanupOldFilesBindReplace, 1,
+	                    {"older_than TIMESTAMPTZ=-infinity", "cleanup_all BOOLEAN=false", "dry_run BOOLEAN=false"});
+	RegisterBindReplace(extension, factory, "ducklake_set_commit_message", SetCommitMessageBindReplace, 3,
+	                    {"extra_info"});
+	RegisterBindReplace(extension, factory, "ducklake_delete_orphaned_files", DeleteOrphanedFilesBindReplace, 1,
 	                    {"older_than TIMESTAMPTZ=-infinity", "cleanup_all BOOLEAN=false", "dry_run BOOLEAN=false"});
 	const std::vector<std::string> merge_options {"min_file_size BIGINT",
 	                                              "max_file_size BIGINT",

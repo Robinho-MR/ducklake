@@ -858,6 +858,21 @@ void DuckLakeSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input
 		if (partition == state_table.partition) {
 			return;
 		}
+		// partitioning relies on the bounds of the column to prune files
+		auto skipped = transaction.GetSkippedStatsFields(input.GetContext(), state_table);
+		for (auto &field : partition) {
+			if (skipped.count(field.column_id)) {
+				std::string column_name = std::to_string(field.column_id);
+				for (auto &column : state_table.columns) {
+					if (column.id == field.column_id) {
+						column_name = column.name;
+					}
+				}
+				throw InvalidInputException("Cannot partition by column \"" + column_name +
+				                            "\" - it is listed in the 'skip_stats_columns' option of table \"" +
+				                            state_table.name + "\"");
+			}
+		}
 		state_table.SetPartition(std::move(partition));
 		state_table.schema_version_changed = true;
 		return;
@@ -1081,10 +1096,39 @@ void DuckLakeSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &input)
 //===--------------------------------------------------------------------===//
 DuckLakeTransaction::DuckLakeTransaction(DuckLakeDatabase &database, bool read_only)
     : database(database), read_only(read_only), inlined_key(GenerateUUID()) {
+	std::lock_guard<std::mutex> guard(database.transactions_lock);
+	database.written_files[this];
 }
 
 DuckLakeTransaction::~DuckLakeTransaction() {
 	RemoveInlinedBuffers(inlined_key);
+	std::lock_guard<std::mutex> guard(database.transactions_lock);
+	database.written_files.erase(this);
+}
+
+void DuckLakeTransaction::NoteWrittenFile(const std::string &path) {
+	if (path.empty() || path.rfind("ducklake-inlined://", 0) == 0) {
+		return;
+	}
+	std::lock_guard<std::mutex> guard(database.transactions_lock);
+	database.written_files[this].insert(path);
+}
+
+void DuckLakeTransaction::NoteWrittenFiles(const std::vector<DLFile> &files) {
+	for (auto &file : files) {
+		if (!file.inlined) {
+			NoteWrittenFile(file.path);
+		}
+	}
+}
+
+std::vector<std::string> DuckLakeDatabase::GetWrittenFiles() {
+	std::lock_guard<std::mutex> guard(transactions_lock);
+	std::vector<std::string> result;
+	for (auto &entry : written_files) {
+		result.insert(result.end(), entry.second.begin(), entry.second.end());
+	}
+	return result;
 }
 
 void DuckLakeTransaction::CheckWritable(const char *operation) {
@@ -1100,6 +1144,22 @@ Connection &DuckLakeTransaction::GetConnection(Context &context) {
 		conn->Execute("BEGIN TRANSACTION").Drain();
 	}
 	return *conn;
+}
+
+std::set<int64_t> DuckLakeTransaction::GetSkippedStatsFields(Context &context, const DLTableState &table) {
+	if (table.id < 0) {
+		return {};
+	}
+	// a field id names a different column in each table, so only the table's own row applies
+	auto rows = Query(context, "SELECT value FROM {METADATA_CATALOG}.ducklake_metadata WHERE key = 'skip_stats_columns' "
+	                           "AND scope = 'table' AND scope_id = " +
+	                               std::to_string(table.id));
+	std::set<int64_t> result;
+	for (auto &row : rows) {
+		auto fields = SkippedStatsFields(GetText(row[0]), table.columns);
+		result.insert(fields.begin(), fields.end());
+	}
+	return result;
 }
 
 std::vector<std::vector<Value>> DuckLakeTransaction::Query(Context &context, const std::string &sql) {
@@ -1503,11 +1563,17 @@ DuckLakeTransaction::LoadNameMaps(Context &context, const std::set<int64_t> &map
 	}
 	std::map<int64_t, std::vector<std::pair<std::vector<std::string>, int64_t>>> result;
 	std::map<std::pair<int64_t, int64_t>, std::vector<std::string>> paths;
-	for (auto &row : Query(context, "SELECT mapping_id, column_id, source_name, target_field_id, parent_column FROM "
-	                                "{METADATA_CATALOG}.ducklake_name_mapping WHERE mapping_id IN (" +
+	for (auto &row : Query(context, "SELECT mapping_id, column_id, source_name, target_field_id, parent_column, "
+	                                "is_partition FROM {METADATA_CATALOG}.ducklake_name_mapping WHERE mapping_id IN (" +
 	                                    ids + ") ORDER BY mapping_id, column_id")) {
 		auto mapping_id = GetInt(row[0]);
 		std::vector<std::string> path;
+		if (GetText(row[5]) == "true") {
+			// read from a hive partition of the file path
+			result[mapping_id].emplace_back(std::vector<std::string> {HIVE_NAME_MAP_MARKER, GetText(row[2])},
+			                                GetInt(row[3]));
+			continue;
+		}
 		if (!row[4].IsNull()) {
 			auto parent = paths.find(std::make_pair(mapping_id, GetInt(row[4])));
 			if (parent == paths.end()) {
@@ -2213,12 +2279,13 @@ static void WriteChangedColumns(std::string &sql, int64_t table_id, int64_t snap
 //! Widens ducklake_table_column_stats by the files a commit adds, as the original does. The first rows of a table
 //! create its rows; a column without one (added after the first rows) or with an unknown bound keeps it unknown.
 static std::string TableColumnStatsSQL(const DLTableState &table, const std::string &table_id, bool first_rows,
-                                       bool exactness) {
+                                       bool exactness, const std::set<int64_t> &skipped) {
 	std::vector<std::map<int64_t, std::map<std::string, std::string>>> file_stats;
 	std::vector<int64_t> record_counts;
 	for (auto &file : table.new_files) {
 		file_stats.push_back(file.inlined ? InlinedBufferStatistics(file.path)
 		                                  : file.column_statistics);
+		StripSkippedStats(file_stats.back(), skipped);
 		record_counts.push_back(file.record_count);
 	}
 	std::string sql;
@@ -2557,7 +2624,11 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 			                                   "WHERE table_id = " +
 			                                       table_id);
 			int64_t next_row_id = row_id_start.empty() ? 0 : GetInt(row_id_start[0][0], 0);
-			sql += TableColumnStatsSQL(*table, table_id, next_row_id == 0, database.SupportsV1_1());
+			auto skipped = GetSkippedStatsFields(context, *table);
+			for (auto &file : table->new_files) {
+				StripSkippedStats(file.column_statistics, skipped);
+			}
+			sql += TableColumnStatsSQL(*table, table_id, next_row_id == 0, database.SupportsV1_1(), skipped);
 			// the name maps of added files: one the table has already is reused
 			std::map<std::string, int64_t> name_maps;
 			for (auto &file : table->new_files) {
@@ -2597,6 +2668,12 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 				std::map<std::vector<std::string>, idx_t> column_ids;
 				for (idx_t i = 0; i < file.name_map.size(); i++) {
 					auto &path = file.name_map[i].first;
+					if (path.size() == 2 && path[0] == HIVE_NAME_MAP_MARKER) {
+						sql += "INSERT INTO {METADATA_CATALOG}.ducklake_name_mapping VALUES (" + mapping + ", " +
+						       std::to_string(i) + ", " + SQLString(path[1]) + ", " +
+						       std::to_string(file.name_map[i].second) + ", NULL, true);\n";
+						continue;
+					}
 					column_ids[path] = i;
 					auto parent_path = path;
 					parent_path.pop_back();
@@ -2797,8 +2874,20 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 	for (idx_t i = 0; i < changes.size(); i++) {
 		changes_made += (i == 0 ? "" : ",") + changes[i];
 	}
+	if (!commit_info_set) {
+		auto required = Query(context, "SELECT value FROM {METADATA_CATALOG}.ducklake_metadata WHERE key = "
+		                               "'require_commit_message' AND scope IS NULL");
+		if (!required.empty() && Lower(GetText(required[0][0])) == "true") {
+			throw Exception(DUCKDB_V2_ERROR_CONFIGURATION_INVALID,
+			                "Commit Information for the snapshot is required but has not been provided. \n * Provide "
+			                "the information with \"CALL ducklake.set_commit_message('author_name', 'commit_message'); "
+			                "\n * Set the required commit message to false with \"CALL "
+			                "ducklake.set_option('require_commit_message', False)\" '\"");
+		}
+	}
 	sql += "INSERT INTO {METADATA_CATALOG}.ducklake_snapshot_changes VALUES (" + snap + ", " + SQLString(changes_made) +
-	       ", NULL, NULL, NULL);\n";
+	       ", " + OptionalText(commit_author) + ", " + OptionalText(commit_message) + ", " +
+	       OptionalText(commit_extra_info) + ");\n";
 	if (schema_changed) {
 		// the schema version of every table whose columns or partitioning changed
 		for (auto table_id : schema_version_tables) {
@@ -3441,6 +3530,16 @@ VirtualSchemaEntry &DuckLakeDatabase::CreateSchema(SchemaCreateInput &input) {
 	schema->created = true;
 	catalog.schemas.push_back(schema);
 	return transaction.GetSchemaEntry(schema, catalog.snapshot);
+}
+
+void DuckLakeDatabase::Checkpoint(Context &context, bool force) {
+	// inlined data first, which can make many files to compact; the functions deleting files last, as most of
+	// those files result from the compaction or the expired snapshots
+	auto conn = context.Connect();
+	for (auto function : {"ducklake_flush_inlined_data", "ducklake_expire_snapshots", "ducklake_merge_adjacent_files",
+	                      "ducklake_rewrite_data_files", "ducklake_cleanup_old_files", "ducklake_delete_orphaned_files"}) {
+		conn.Execute(std::string("CALL ") + function + "(" + SQLString(name) + ")").Drain();
+	}
 }
 
 void DuckLakeDatabase::OnDetach(Context &context) {
