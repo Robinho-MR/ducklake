@@ -1217,6 +1217,9 @@ std::set<int64_t> DuckLakeTransaction::GetSkippedStatsFields(Context &context, c
 //! Logs a metadata query under the DuckLakeMetadata log type, as the original does
 static void LogMetadataQuery(Context &context, const std::string &catalog, const std::string &query,
                              std::chrono::steady_clock::time_point start) {
+	if (!context.ShouldLog(LogLevel::LOG_DEBUG, METADATA_LOG_TYPE)) {
+		return;
+	}
 	auto elapsed = std::chrono::steady_clock::now() - start;
 	auto elapsed_ms = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
 	auto &factory = context.GetFactory();
