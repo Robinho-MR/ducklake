@@ -1,5 +1,6 @@
 #include "ducklake_v2.hpp"
 
+#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -860,39 +861,54 @@ std::vector<CompactionResult> MergeAdjacentFiles(Context &context, MetadataWrite
 	std::vector<CompactionResult> results;
 	auto target = ParseSize(GetOption(writer, "target_file_size", entry.schema->id, table.id).value_or("512MB"));
 	auto files = LiveFiles(writer, table.id, filter);
-	std::vector<std::vector<CompactionFile>> groups;
-	std::vector<CompactionFile> group;
-	int64_t group_size = 0;
-	auto flush = [&]() {
-		if (group.size() > 1) {
-			groups.push_back(group);
-		}
-		group.clear();
-		group_size = 0;
-	};
+	// as the original: the candidates are the small files without deletes, by partition, and each run of them grows
+	// while that brings its size closer to the target
+	std::vector<std::pair<std::pair<int64_t, std::string>, std::vector<CompactionFile>>> candidates;
 	for (auto &file : files) {
 		if (file.delete_file_id >= 0 || file.file_size >= target) {
-			flush();
 			continue;
 		}
-		if (!group.empty() && (group_size + file.file_size > target || file.partition_id != group[0].partition_id ||
-		                       file.partition_key != group[0].partition_key)) {
-			flush();
+		auto key = std::make_pair(file.partition_id, file.partition_key);
+		auto candidate =
+		    std::find_if(candidates.begin(), candidates.end(), [&](const decltype(candidates)::value_type &c) {
+			    return c.first == key;
+		    });
+		if (candidate == candidates.end()) {
+			candidates.emplace_back(key, std::vector<CompactionFile>());
+			candidate = candidates.end() - 1;
 		}
-		group.push_back(file);
-		group_size += file.file_size;
+		candidate->second.push_back(file);
 	}
-	flush();
+	std::vector<std::vector<CompactionFile>> groups;
+	for (auto &candidate : candidates) {
+		auto &list = candidate.second;
+		if (list.size() <= 1) {
+			continue;
+		}
+		for (idx_t start = 0; start < list.size() && max_files > 0; start++) {
+			int64_t current = 0;
+			idx_t end = start;
+			for (; end < list.size(); end++) {
+				auto merged = current + list[end].file_size;
+				if (current > 0 && std::llabs(merged - target) >= std::llabs(current - target)) {
+					break;
+				}
+				current = merged;
+			}
+			max_files--;
+			if (end - start > 1) {
+				auto first = list.begin() + static_cast<int64_t>(start);
+				groups.emplace_back(first, list.begin() + static_cast<int64_t>(end));
+				start = end - 1;
+			}
+		}
+	}
 
 	auto &factory = context.GetFactory();
 	auto schema = MakeReaderSchema(factory, ColumnsWithInternal(table.columns)).ToSQLString();
 	auto field_ids = CompactedFieldIds(factory, table.columns, true);
 	CreateDirectories(context, table.path);
 	for (auto &merge : groups) {
-		if (max_files <= 0) {
-			break;
-		}
-		max_files--;
 		std::string paths;
 		std::string order;
 		std::vector<int64_t> sources;
