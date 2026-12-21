@@ -1891,9 +1891,7 @@ DLFile AddedFile(Connection &conn, const DLTableState &table, const std::string 
 			if (!row[5].IsNull()) {
 				values["max"] = GetText(row[5]);
 			}
-			if (!row[6].IsNull()) {
-				values["contains_nan"] = GetText(row[6]);
-			}
+			// as the original, whether an added file holds NaN is left unknown
 			if (exactness && !row[4].IsNull() && !row[7].IsNull()) {
 				values["min_is_exact"] = GetText(row[7]);
 			}
