@@ -31,12 +31,25 @@ struct ScanFile {
 	bool column_statistics_exact = false;
 	//! Whether the file is of the transaction: its rows are not in the committed table statistics
 	bool local = false;
+	//! For a committed file of the current partition spec: the value of its bucket keys, by key index; nothing for
+	//! NULL
+	std::map<idx_t, std::optional<std::string>> partition_values;
 };
 
 constexpr const char *COLUMN_STATISTICS_TYPE = "MAP(VARCHAR, MAP(VARCHAR, VARCHAR))";
 
+//! A bucket key of the partition spec, which the equality and IN filters of its column fold into buckets
+struct BucketKey {
+	//! The column of the table and the partition key index
+	idx_t column = 0;
+	idx_t key_index = 0;
+	DLColumn definition;
+	idx_t bucket_count = 0;
+};
+
 struct ScanData {
 	std::vector<ScanFile> files;
+	std::vector<BucketKey> bucket_keys;
 	//! Whether the table has the rowid and snapshot_id virtual columns, which a column of the name shadows
 	bool row_id = true;
 	bool snapshot_id = true;
@@ -165,6 +178,99 @@ std::string SchemaEntryType(idx_t level, idx_t depth) {
 	return result + ")";
 }
 
+//! Whether a column of the expression's operator is the table column
+bool IsColumnRef(TableFunction::FilterPushdownInput &input, const Expression &expr, idx_t column) {
+	return expr.GetType() == ExpressionType::BOUND_COLUMN_REF && input.GetColumnIndex(expr.GetColumnIndex()) == column;
+}
+
+//! The buckets an equality or IN filter on the key's column leaves, appended to buckets, as the original folds them:
+//! false for any other filter shape, a disjunction or a constant that does not fold
+bool CollectBuckets(TableFunction::FilterPushdownInput &input, const BucketKey &key, const Expression &expr,
+                    std::set<std::string> &buckets) {
+	auto &factory = input.GetContext().GetFactory();
+	switch (expr.GetType()) {
+	case ExpressionType::COMPARE_EQUAL: {
+		auto left = expr.GetChild(0);
+		auto right = expr.GetChild(1);
+		std::optional<Value> constant;
+		if (IsColumnRef(input, left, key.column) && right.GetType() == ExpressionType::VALUE_CONSTANT) {
+			constant = right.GetConstantValue();
+		} else if (IsColumnRef(input, right, key.column) && left.GetType() == ExpressionType::VALUE_CONSTANT) {
+			constant = left.GetConstantValue();
+		} else {
+			return false;
+		}
+		auto bucket = BucketPartitionValue(factory, key.definition, key.bucket_count, *constant);
+		if (!bucket) {
+			return false;
+		}
+		buckets.insert(*bucket);
+		return true;
+	}
+	case ExpressionType::COMPARE_IN: {
+		if (expr.GetChildCount() < 2 || !IsColumnRef(input, expr.GetChild(0), key.column)) {
+			return false;
+		}
+		// a NULL in the list matches no row
+		std::set<std::string> result;
+		for (idx_t i = 1; i < expr.GetChildCount(); i++) {
+			auto child = expr.GetChild(i);
+			if (child.GetType() != ExpressionType::VALUE_CONSTANT) {
+				return false;
+			}
+			auto constant = child.GetConstantValue();
+			if (constant.IsNull()) {
+				continue;
+			}
+			auto bucket = BucketPartitionValue(factory, key.definition, key.bucket_count, constant);
+			if (!bucket) {
+				return false;
+			}
+			result.insert(*bucket);
+		}
+		if (result.empty()) {
+			return false;
+		}
+		buckets.insert(result.begin(), result.end());
+		return true;
+	}
+	case ExpressionType::CONJUNCTION_AND: {
+		bool any = false;
+		for (idx_t i = 0; i < expr.GetChildCount(); i++) {
+			any = CollectBuckets(input, key, expr.GetChild(i), buckets) || any;
+		}
+		return any;
+	}
+	default:
+		return false;
+	}
+}
+
+//! Drops the committed files of the current partition spec whose bucket no equality or IN filter of the scan can
+//! match, as the original prunes them by their partition values; other keys are pruned by the file bounds
+void ScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
+	auto &data = input.GetBindData<ScanData>();
+	for (auto &key : data.bucket_keys) {
+		std::set<std::string> buckets;
+		bool folded = false;
+		for (idx_t i = 0; i < input.GetFilterCount(); i++) {
+			folded = CollectBuckets(input, key, input.GetFilter(i), buckets) || folded;
+		}
+		if (!folded) {
+			continue;
+		}
+		std::vector<ScanFile> remaining;
+		for (auto &file : data.files) {
+			auto value = file.partition_values.find(key.key_index);
+			if (value != file.partition_values.end() && (!value->second || !buckets.count(*value->second))) {
+				continue;
+			}
+			remaining.push_back(std::move(file));
+		}
+		data.files = std::move(remaining);
+	}
+}
+
 Value MakeSchemaMap(Factory &factory, const std::vector<DLColumn> &columns, idx_t level, idx_t depth) {
 	std::vector<std::pair<Value, Value>> entries;
 	for (auto &column : columns) {
@@ -212,6 +318,7 @@ TableFunction MakeScanFunction(Factory &factory) {
 	                                         "column_statistics_exact BOOLEAN)"));
 	function.SetInitGlobalCallback(ScanInitGlobal);
 	function.SetExecCallback(ScanExec);
+	function.SetFilterPushdownCallback(ScanFilterPushdown);
 	return function;
 }
 
@@ -232,6 +339,7 @@ void ColumnBound::AddFile(const std::map<std::string, std::string> *stats, int64
 	if (!stats) {
 		state = State::UNKNOWN;
 		null_known = false;
+		nan_known = false;
 		return;
 	}
 	auto nulls = stats->find("null_count");
@@ -249,10 +357,11 @@ void ColumnBound::AddFile(const std::map<std::string, std::string> *stats, int64
 	}
 	count += record_count;
 	auto nan = stats->find("contains_nan");
-	if (nan != stats->end() && nan->second == "true") {
-		// NaN sorts above every value, and the writer leaves it out of the max
-		state = State::UNKNOWN;
-		return;
+	if (nan == stats->end()) {
+		nan_known = false;
+	} else if (nan->second == "true") {
+		// the bounds leave NaN out, as ducklake_table_column_stats keeps them
+		has_nan = true;
 	}
 	auto min = stats->find("min");
 	auto max = stats->find("max");
@@ -309,15 +418,17 @@ TableStatistics(DuckLakeTransaction &transaction, Context &context, int64_t tabl
 	for (auto &file : files) {
 		has_committed = has_committed || !file.local;
 	}
-	// column id -> contains_null, min_value, max_value of the committed rows
+	// column id -> contains_null, min_value, max_value, contains_nan of the committed rows
 	struct CommittedStats {
 		std::optional<bool> contains_null;
 		std::optional<std::string> min;
 		std::optional<std::string> max;
+		std::optional<bool> contains_nan;
 	};
 	std::map<int64_t, CommittedStats> committed;
 	if (has_committed) {
-		for (auto &row : transaction.Query(context, "SELECT column_id, contains_null, min_value, max_value FROM "
+		for (auto &row : transaction.Query(context, "SELECT column_id, contains_null, min_value, max_value, "
+		                                            "contains_nan FROM "
 		                                            "{METADATA_CATALOG}.ducklake_table_column_stats WHERE table_id = " +
 		                                                std::to_string(table_id))) {
 			auto &entry = committed[GetInt(row[0])];
@@ -330,6 +441,9 @@ TableStatistics(DuckLakeTransaction &transaction, Context &context, int64_t tabl
 			if (!row[3].IsNull()) {
 				entry.max = row[3].ToText();
 			}
+			if (!row[4].IsNull()) {
+				entry.contains_nan = row[4].ToText() == "true";
+			}
 		}
 	}
 	std::string select;
@@ -339,6 +453,8 @@ TableStatistics(DuckLakeTransaction &transaction, Context &context, int64_t tabl
 			continue;
 		}
 		auto key = SQLIdentifier(column.name);
+		// NaN sorts above every other value and the bounds leave it out: the max of a column with NaN is NaN
+		auto is_float = column.type == "float32" || column.type == "float64";
 		ColumnBound bound;
 		bool committed_nulls = false;
 		if (has_committed) {
@@ -352,7 +468,11 @@ TableStatistics(DuckLakeTransaction &transaction, Context &context, int64_t tabl
 			} else {
 				committed_nulls = *entry.contains_null;
 			}
-			if (!entry.min || !entry.max) {
+			if (is_float && entry.contains_nan.value_or(false) && entry.min) {
+				bound.state = ColumnBound::State::BOUNDED;
+				bound.mins.push_back(*entry.min);
+				bound.maxes.push_back("nan");
+			} else if (!entry.min || !entry.max) {
 				bound.state = ColumnBound::State::UNKNOWN;
 			} else {
 				bound.state = ColumnBound::State::BOUNDED;
@@ -378,7 +498,15 @@ TableStatistics(DuckLakeTransaction &transaction, Context &context, int64_t tabl
 				} catch (std::exception &) {
 				}
 			}
-			bound.AddFile(&stats->second, record_count);
+			auto nan = stats->second.find("contains_nan");
+			if (nan != stats->second.end() && stats->second.count("min")) {
+				auto file_stats = stats->second;
+				file_stats.erase("contains_nan");
+				file_stats["max"] = "nan";
+				bound.AddFile(&file_stats, record_count);
+			} else {
+				bound.AddFile(&stats->second, record_count);
+			}
 		}
 		if (!described) {
 			continue;
@@ -433,6 +561,7 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 	auto paths = LeafColumnPaths(state->columns);
 	std::set<int64_t> boolean_columns;
 	std::set<int64_t> double_columns;
+	std::set<int64_t> float_columns;
 	std::vector<const DLColumn *> stack;
 	for (auto &column : state->columns) {
 		stack.push_back(&column);
@@ -446,6 +575,9 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 		if (column->type == "float64") {
 			double_columns.insert(column->id);
 		}
+		if (column->type == "float32" || column->type == "float64") {
+			float_columns.insert(column->id);
+		}
 		for (auto &child : column->children) {
 			stack.push_back(&child);
 		}
@@ -455,9 +587,51 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 	data.snapshot_id = !HasColumnNamed(state->columns, "snapshot_id");
 	auto row_id = data.row_id;
 	auto snapshot_id = data.snapshot_id;
+	// the bucket keys of the committed spec, with the partition values of the files written with it
+	std::map<int64_t, std::map<idx_t, std::optional<std::string>>> partition_values;
+	if (!state->partition_changed && state->partition_id >= 0) {
+		std::string key_indexes;
+		for (idx_t i = 0; i < state->partition.size(); i++) {
+			auto &field = state->partition[i];
+			auto column = std::find_if(state->columns.begin(), state->columns.end(),
+			                           [&](const DLColumn &c) { return c.id == field.column_id; });
+			// a nested value hashes its text, whose zeros and NaNs keep their sign: it is not folded
+			if (field.transform.rfind("bucket(", 0) != 0 || column == state->columns.end() ||
+			    !column->children.empty()) {
+				continue;
+			}
+			BucketKey key;
+			key.column = static_cast<idx_t>(column - state->columns.begin());
+			key.key_index = i;
+			key.definition = *column;
+			try {
+				key.bucket_count = static_cast<idx_t>(std::stoll(field.transform.substr(7)));
+			} catch (std::exception &) {
+				continue;
+			}
+			data.bucket_keys.push_back(std::move(key));
+			key_indexes += (key_indexes.empty() ? "" : ", ") + std::to_string(i);
+		}
+		if (!data.bucket_keys.empty()) {
+			for (auto &row : transaction.Query(
+			         context, "SELECT data_file_id, partition_key_index, partition_value FROM "
+			                  "{METADATA_CATALOG}.ducklake_file_partition_value WHERE table_id = " +
+			                      std::to_string(state->id) + " AND partition_key_index IN (" + key_indexes + ")")) {
+				auto &values = partition_values[GetInt(row[0])];
+				values[static_cast<idx_t>(GetInt(row[1]))] =
+				    row[2].IsNull() ? std::nullopt : std::optional<std::string>(GetText(row[2]));
+			}
+		}
+	}
 	for (auto &file : transaction.GetFiles(context, *state)) {
 		ScanFile scan_file;
 		scan_file.path = file.path;
+		if (file.id >= 0 && file.inlined_table.empty() && file.partition_id == state->partition_id) {
+			auto values = partition_values.find(file.id);
+			if (values != partition_values.end()) {
+				scan_file.partition_values = values->second;
+			}
+		}
 		scan_file.local = file.id < 0 && file.inlined_table.empty();
 		if (!file.inlined_table.empty()) {
 			// committed inlined rows hold their row ids and snapshots
@@ -517,7 +691,12 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 			}
 			auto &stats = scan_file.column_statistics[path->second];
 			for (auto &stat : column.second) {
-				if (stat.first == "min" || stat.first == "max" || stat.first == "null_count") {
+				if (stat.first == "contains_nan") {
+					// the bounds leave NaN out: the reader still reads the file for a filter NaN matches
+					if (stat.second == "true") {
+						stats[stat.first] = stat.second;
+					}
+				} else if (stat.first == "min" || stat.first == "max" || stat.first == "null_count") {
 					auto value = stat.second;
 					// the writer reports the bounds of a boolean as 0 and 1
 					if (stat.first != "null_count" && boolean_columns.count(column.first) &&
@@ -542,11 +721,12 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 					stats[stat.first] = value;
 				}
 			}
-			auto nan = column.second.find("contains_nan");
-			if (nan != column.second.end() && nan->second == "true") {
-				// NaN sorts above every other value, and the writer leaves it out of
-				// the max
-				stats.erase("max");
+			if (float_columns.count(column.first) && !column.second.count("contains_nan") &&
+			    (stats.count("min") || stats.count("max"))) {
+				// as the original, a file that does not say whether it holds NaN, e.g. an added one, may hold one;
+				// its max then does not answer MAX
+				stats["contains_nan"] = "true";
+				widened = true;
 			}
 			if (stats.empty()) {
 				scan_file.column_statistics.erase(path->second);

@@ -2388,6 +2388,9 @@ static std::string TableColumnStatsSQL(const DLTableState &table, const std::str
 		auto new_max =
 		    bounded ? "(" + ColumnBound::BoundSQL("list_max", bound.maxes, type) + ")" : "CAST(NULL AS " + type + ")";
 		auto new_null = !bound.null_known ? std::string("NULL") : bound.null_count > 0 ? "true" : "false";
+		// as the original, only a FLOAT or DOUBLE column tells whether it holds NaN
+		auto is_float = column.type == "float32" || column.type == "float64";
+		auto new_nan = !is_float || !bound.nan_known ? std::string("NULL") : bound.has_nan ? "true" : "false";
 		auto where = " WHERE table_id = " + table_id + " AND column_id = " + std::to_string(column.id) + ";\n";
 		// whether the new bounds are attained exactly
 		auto min_exact = bounded ? ColumnBound::ExactSQL(new_min, bound.mins, bound.min_exact, type) : "NULL";
@@ -2395,10 +2398,10 @@ static std::string TableColumnStatsSQL(const DLTableState &table, const std::str
 		if (first_rows) {
 			sql += "DELETE FROM {METADATA_CATALOG}.ducklake_table_column_stats" + where;
 			sql += "INSERT INTO {METADATA_CATALOG}.ducklake_table_column_stats (table_id, column_id, contains_null, "
-			       "min_value, max_value" +
+			       "contains_nan, min_value, max_value" +
 			       std::string(exactness ? ", min_is_exact, max_is_exact" : "") + ") VALUES (" + table_id + ", " +
-			       std::to_string(column.id) + ", CAST(" + new_null + " AS BOOLEAN), " + new_min + "::VARCHAR, " +
-			       new_max + "::VARCHAR" +
+			       std::to_string(column.id) + ", CAST(" + new_null + " AS BOOLEAN), CAST(" + new_nan +
+			       " AS BOOLEAN), " + new_min + "::VARCHAR, " + new_max + "::VARCHAR" +
 			       (exactness ? ", CAST(" + min_exact + " AS BOOLEAN), CAST(" + max_exact + " AS BOOLEAN)"
 			                  : std::string()) +
 			       ");\n";
@@ -2406,6 +2409,8 @@ static std::string TableColumnStatsSQL(const DLTableState &table, const std::str
 		}
 		std::string set = "contains_null = CASE WHEN contains_null IS NULL OR CAST(" + new_null +
 		                  " AS BOOLEAN) IS NULL THEN NULL ELSE contains_null OR CAST(" + new_null + " AS BOOLEAN) END";
+		set += ", contains_nan = CASE WHEN contains_nan IS NULL OR CAST(" + new_nan +
+		       " AS BOOLEAN) IS NULL THEN NULL ELSE contains_nan OR CAST(" + new_nan + " AS BOOLEAN) END";
 		if (bound.state == ColumnBound::State::UNKNOWN || (!bounded && bound.state != ColumnBound::State::NO_VALUES)) {
 			set += ", min_value = NULL, max_value = NULL";
 		} else if (bounded) {

@@ -693,6 +693,10 @@ bool IsDuckLakeOption(const std::string &option);
 DLWriteLayout GetWriteLayout(const DLTableState &table);
 //! Registers murmur3_32, the hash of the bucket partition transform
 void RegisterMurmur3(Extension &extension, Factory &factory);
+//! The partition value a bucket key of the column has for a value, as the writer computes it; nothing when the value
+//! does not cast to the column, is NULL or NaN, or equal values can hash to other buckets
+std::optional<std::string> BucketPartitionValue(Factory &factory, const DLColumn &column, idx_t bucket_count,
+                                                const Value &value);
 //! The layout of a write: how the files are partitioned and sorted
 struct DLWriteLayout {
 	std::vector<DLPartitionField> partition;
@@ -728,6 +732,9 @@ struct ColumnBound {
 	bool null_known = true;
 	int64_t null_count = 0;
 	int64_t count = 0;
+	//! Whether every file tells whether it holds NaN, and whether one does; the bounds leave NaN out
+	bool nan_known = true;
+	bool has_nan = false;
 
 	//! Adds the statistics of a file of the given number of rows, by statistic name; none when null
 	void AddFile(const std::map<std::string, std::string> *stats, int64_t record_count);

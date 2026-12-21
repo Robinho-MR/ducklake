@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <limits>
 
@@ -680,6 +681,71 @@ void RegisterMurmur3(Extension &extension, Factory &factory) {
 		function.SetExecCallback(overload.exec);
 		extension.Register(function);
 	}
+}
+
+std::optional<std::string> BucketPartitionValue(Factory &factory, const DLColumn &column, idx_t bucket_count,
+                                                const Value &value) {
+	if (value.IsNull() || bucket_count == 0) {
+		return std::nullopt;
+	}
+	auto &type = column.type;
+	std::optional<Value> cast;
+	try {
+		cast = value.Cast(factory, factory.ParseType(column.DuckDBType()));
+	} catch (std::exception &) {
+		return std::nullopt;
+	}
+	if (cast->IsNull()) {
+		return std::nullopt;
+	}
+	// the hash of the value murmur3_32 hashes, as PartitionKeyExpression gives it
+	int32_t hash;
+	if (type == "int8" || type == "int16" || type == "int32" || type == "int64") {
+		hash = HashValue<int64_t>(cast->Get<int64_t>());
+	} else if (type == "boolean") {
+		hash = HashValue<int64_t>(cast->Get<bool>() ? 1 : 0);
+	} else if (type == "float32" || type == "float64") {
+		auto number = cast->Get<double>();
+		if (std::isnan(number)) {
+			// every NaN is equal, but a NaN with the sign bit set has another bucket
+			return std::nullopt;
+		}
+		hash = HashValue<double>(number == 0.0 ? 0.0 : number);
+	} else if (type == "varchar") {
+		auto text = cast->Get<varchar_t>().view();
+		hash = Murmur3(reinterpret_cast<const uint8_t *>(text.data()), text.size());
+	} else if (type == "date") {
+		hash = HashValue<int64_t>(cast->Get<date_t>().days);
+	} else if (type == "timestamp") {
+		hash = HashValue<int64_t>(cast->Get<timestamp_t>().micros);
+	} else if (type == "timestamptz") {
+		hash = HashValue<int64_t>(cast->Get<timestamp_tz_t>().micros);
+	} else if (type == "time") {
+		hash = HashValue<int64_t>(cast->Get<dtime_t>().micros);
+	} else if (type == "timestamp_ns") {
+		hash = HashValue<int64_t>(cast->Get<timestamp_ns_t>().nanos);
+	} else if (type == "timestamp_ms") {
+		hash = HashValue<int64_t>(cast->Get<timestamp_ms_t>().millis);
+	} else if (type == "timestamp_s") {
+		hash = HashValue<int64_t>(cast->Get<timestamp_s_t>().seconds);
+	} else if (type.rfind("decimal(", 0) == 0 && std::stoi(type.substr(8)) <= 18) {
+		// the unscaled value: the text without its decimal point
+		auto text = cast->ToText();
+		text.erase(std::remove(text.begin(), text.end(), '.'), text.end());
+		try {
+			hash = HashValue<int64_t>(std::stoll(text));
+		} catch (std::exception &) {
+			return std::nullopt;
+		}
+	} else if (column.children.empty() && type.find("tz") == std::string::npos) {
+		// its text, which for a type with a time zone depends on the session
+		auto text = cast->ToText();
+		hash = Murmur3(reinterpret_cast<const uint8_t *>(text.data()), text.size());
+	} else {
+		// a nested value hashes its text, whose zeros and NaNs keep their sign
+		return std::nullopt;
+	}
+	return std::to_string((static_cast<int64_t>(hash) & 2147483647) % static_cast<int64_t>(bucket_count));
 }
 
 //! The SQL of the value a partition key has for a row, over the column
