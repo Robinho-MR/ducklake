@@ -380,6 +380,9 @@ struct DLSnapshot {
 //===--------------------------------------------------------------------===//
 class DuckLakeDatabase;
 class DuckLakeSchema;
+//! The log type each metadata query is logged under
+constexpr const char *METADATA_LOG_TYPE = "DuckLakeMetadata";
+
 class DuckLakeTransaction;
 
 class DuckLakeTable final : public VirtualTableEntry {

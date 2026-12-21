@@ -1214,16 +1214,37 @@ std::set<int64_t> DuckLakeTransaction::GetSkippedStatsFields(Context &context, c
 	return result;
 }
 
+//! Logs a metadata query under the DuckLakeMetadata log type, as the original does
+static void LogMetadataQuery(Context &context, const std::string &catalog, const std::string &query,
+                             std::chrono::steady_clock::time_point start) {
+	auto elapsed = std::chrono::steady_clock::now() - start;
+	auto elapsed_ms = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+	auto &factory = context.GetFactory();
+	std::vector<std::pair<std::string, Value>> fields;
+	fields.emplace_back("catalog", Value::Create(factory, varchar_t(catalog)));
+	fields.emplace_back("query", Value::Create(factory, varchar_t(query)));
+	fields.emplace_back("elapsed_ms", Value::Create(factory, elapsed_ms));
+	context.Log(LogLevel::LOG_DEBUG, Value::CreateStruct(factory, fields).ToText(), METADATA_LOG_TYPE);
+}
+
 std::vector<std::vector<Value>> DuckLakeTransaction::Query(Context &context, const std::string &sql) {
 	auto &connection = GetConnection(context);
-	return FetchAll(connection.Execute(database.Format(sql)));
+	auto query = database.Format(sql);
+	auto start = std::chrono::steady_clock::now();
+	auto rows = FetchAll(connection.Execute(query));
+	LogMetadataQuery(context, database.name, query, start);
+	return rows;
 }
 
 std::vector<std::vector<Value>> DuckLakeTransaction::Query(Context &context, const std::string &sql,
                                                            const std::vector<Value> &params) {
 	auto &connection = GetConnection(context);
-	auto statement = connection.ParseSQL(database.Format(sql)).Next();
-	return FetchAll(connection.Execute(statement, params));
+	auto query = database.Format(sql);
+	auto start = std::chrono::steady_clock::now();
+	auto statement = connection.ParseSQL(query).Next();
+	auto rows = FetchAll(connection.Execute(statement, params));
+	LogMetadataQuery(context, database.name, query, start);
+	return rows;
 }
 
 std::vector<std::vector<Value>>
@@ -1231,9 +1252,13 @@ DuckLakeTransaction::QueryWithCollection(Context &context, const std::string &sq
                                          const ColumnDataCollection &collection,
                                          const std::vector<std::string> &column_names) {
 	auto &connection = GetConnection(context);
-	auto statement = connection.ParseSQL(database.Format(sql)).Next();
+	auto query = database.Format(sql);
+	auto start = std::chrono::steady_clock::now();
+	auto statement = connection.ParseSQL(query).Next();
 	statement.AddCollection(name, collection, column_names);
-	return FetchAll(connection.Execute(statement));
+	auto rows = FetchAll(connection.Execute(statement));
+	LogMetadataQuery(context, database.name, query, start);
+	return rows;
 }
 
 const DLSnapshot &DuckLakeTransaction::GetSnapshot(Context &context) {
