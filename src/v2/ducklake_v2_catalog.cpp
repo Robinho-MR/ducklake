@@ -2453,6 +2453,25 @@ static std::string ValueCountText(const std::map<std::string, std::string> &stat
 	return std::to_string(value_count - null_count) + ", " + nulls->second;
 }
 
+//! Takes the files a commit ends because every row was deleted out of the table stats, as the original does: while
+//! rows remain the column stats are dropped, since they may cover the dropped values; once none do, they are reset
+static std::string DroppedFileStatsSQL(const std::string &table_id, int64_t rows, int64_t size) {
+	auto where = " WHERE table_id = " + table_id;
+	auto remaining = "(SELECT record_count FROM {METADATA_CATALOG}.ducklake_table_stats" + where + ")";
+	auto live_size = "(SELECT coalesce(sum(file_size_bytes), 0) FROM {METADATA_CATALOG}.ducklake_data_file" + where +
+	                 " AND end_snapshot IS NULL)";
+	auto r = std::to_string(rows);
+	auto z = std::to_string(size);
+	return "UPDATE {METADATA_CATALOG}.ducklake_table_stats SET record_count = record_count - " + r +
+	       ", file_size_bytes = CASE WHEN record_count IS NOT NULL AND record_count - " + r +
+	       " <= 0 THEN 0 WHEN file_size_bytes >= " + z + " THEN file_size_bytes - " + z + " ELSE " + live_size +
+	       " END" + where + ";\n" + "DELETE FROM {METADATA_CATALOG}.ducklake_table_column_stats" + where +
+	       " AND coalesce(" + remaining + ", 1) > 0;\n" +
+	       "UPDATE {METADATA_CATALOG}.ducklake_table_column_stats SET contains_null = NULL, contains_nan = NULL, "
+	       "min_value = NULL, max_value = NULL, extra_stats = NULL" +
+	       where + " AND " + remaining + " <= 0;\n";
+}
+
 void DuckLakeTransaction::WriteCommit(Context &context) {
 	auto snapshot_id = snapshot.id + 1;
 	auto next_catalog_id = snapshot.next_catalog_id;
@@ -2883,6 +2902,8 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 			for (auto &file : table->new_files) {
 				files[file.path] = &file;
 			}
+			int64_t dropped_rows = 0;
+			int64_t dropped_size = 0;
 			for (auto &entry : table->new_deletes) {
 				auto file = files.find(entry.first);
 				if (file == files.end()) {
@@ -2898,6 +2919,8 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 					sql += "UPDATE {METADATA_CATALOG}.ducklake_data_file SET "
 					       "end_snapshot = " +
 					       snap + " WHERE data_file_id = " + std::to_string(file->second->id) + ";\n";
+					dropped_rows += file->second->record_count;
+					dropped_size += file->second->file_size;
 					continue;
 				}
 				auto relative = delete_file.path.rfind(table->path, 0) == 0;
@@ -2916,6 +2939,9 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 				        : delete_file.row_group_count < 0 ? std::string(", NULL")
 				                                          : ", " + std::to_string(delete_file.row_group_count)) +
 				       ");\n";
+			}
+			if (dropped_rows > 0 || dropped_size > 0) {
+				sql += DroppedFileStatsSQL(table_id, dropped_rows, dropped_size);
 			}
 		}
 	}
