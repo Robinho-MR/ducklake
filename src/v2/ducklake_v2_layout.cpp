@@ -683,6 +683,24 @@ void RegisterMurmur3(Extension &extension, Factory &factory) {
 	}
 }
 
+//! Whether values equal to this one can hash to other buckets, as for NaNs and for zeros inside nested values
+static bool EqualsValuesInOtherBuckets(const Value &value, bool nested) {
+	if (value.IsNull()) {
+		return false;
+	}
+	auto id = value.GetLogicalType().GetTypeId();
+	if (id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE) {
+		auto number = value.Get<double>();
+		return std::isnan(number) || (nested && number == 0);
+	}
+	for (idx_t i = 0; i < value.GetChildCount(); i++) {
+		if (EqualsValuesInOtherBuckets(value.GetChild(i), true)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 std::optional<std::string> BucketPartitionValue(Factory &factory, const DLColumn &column, idx_t bucket_count,
                                                 const Value &value) {
 	if (value.IsNull() || bucket_count == 0) {
@@ -695,7 +713,7 @@ std::optional<std::string> BucketPartitionValue(Factory &factory, const DLColumn
 	} catch (std::exception &) {
 		return std::nullopt;
 	}
-	if (cast->IsNull()) {
+	if (cast->IsNull() || EqualsValuesInOtherBuckets(*cast, false)) {
 		return std::nullopt;
 	}
 	// the hash of the value murmur3_32 hashes, as PartitionKeyExpression gives it
@@ -706,10 +724,6 @@ std::optional<std::string> BucketPartitionValue(Factory &factory, const DLColumn
 		hash = HashValue<int64_t>(cast->Get<bool>() ? 1 : 0);
 	} else if (type == "float32" || type == "float64") {
 		auto number = cast->Get<double>();
-		if (std::isnan(number)) {
-			// every NaN is equal, but a NaN with the sign bit set has another bucket
-			return std::nullopt;
-		}
 		hash = HashValue<double>(number == 0.0 ? 0.0 : number);
 	} else if (type == "varchar") {
 		auto text = cast->Get<varchar_t>().view();
@@ -737,12 +751,11 @@ std::optional<std::string> BucketPartitionValue(Factory &factory, const DLColumn
 		} catch (std::exception &) {
 			return std::nullopt;
 		}
-	} else if (column.children.empty() && type.find("tz") == std::string::npos) {
-		// its text, which for a type with a time zone depends on the session
+	} else if (type.find("tz") == std::string::npos) {
+		// its text, as a nested value hashes it; the text of a type with a time zone depends on the session
 		auto text = cast->ToText();
 		hash = Murmur3(reinterpret_cast<const uint8_t *>(text.data()), text.size());
 	} else {
-		// a nested value hashes its text, whose zeros and NaNs keep their sign
 		return std::nullopt;
 	}
 	return std::to_string((static_cast<int64_t>(hash) & 2147483647) % static_cast<int64_t>(bucket_count));

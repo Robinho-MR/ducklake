@@ -1,5 +1,6 @@
 #include "ducklake_v2.hpp"
 
+#include <cctype>
 #include <set>
 #include <cmath>
 #include <cstdio>
@@ -269,6 +270,66 @@ void ScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
 		}
 		data.files = std::move(remaining);
 	}
+}
+
+//! The types whose values a bucket key hashes alike, as the original groups them: a value of a file written before a
+//! type change keeps its bucket only when both types are of one group
+std::string BucketHashClass(const std::string &type) {
+	if (type == "int8" || type == "int16" || type == "int32" || type == "int64") {
+		return "decimal(18,0)";
+	}
+	if (type == "uint8" || type == "uint16" || type == "uint32" || type == "uint64" || type == "int128" ||
+	    type == "uint128") {
+		return "decimal(38,0)";
+	}
+	if (type.rfind("decimal(", 0) == 0) {
+		auto comma = type.find(',');
+		if (comma == std::string::npos) {
+			return type;
+		}
+		auto width = std::atoi(type.substr(8, comma - 8).c_str());
+		return std::string(width <= 18 ? "decimal(18," : "decimal(38,") + type.substr(comma + 1);
+	}
+	if (type == "float32") {
+		return "float64";
+	}
+	return type;
+}
+
+//! Whether a time ends in a UTC offset, as in 12:00:00.5+02 or 12:00:00-04:30
+bool HasUtcOffset(const std::string &text) {
+	auto digits = [&](idx_t end, idx_t &start) {
+		start = end;
+		while (start > 0 && std::isdigit(static_cast<unsigned char>(text[start - 1]))) {
+			start--;
+		}
+		return end - start;
+	};
+	auto sign = text.find_last_of("+-");
+	if (sign == std::string::npos) {
+		return false;
+	}
+	// HH(:MM)* after the sign
+	idx_t group = 0;
+	for (idx_t i = sign + 1; i <= text.size(); i++) {
+		if (i == text.size() || text[i] == ':') {
+			if (group != 2) {
+				return false;
+			}
+			group = 0;
+		} else if (std::isdigit(static_cast<unsigned char>(text[i]))) {
+			group++;
+		} else {
+			return false;
+		}
+	}
+	// :SS or :SS.fraction before it
+	idx_t start;
+	auto count = digits(sign, start);
+	if (start > 0 && text[start - 1] == '.' && count > 0) {
+		count = digits(start - 1, start);
+	}
+	return count == 2 && start > 0 && text[start - 1] == ':';
 }
 
 Value MakeSchemaMap(Factory &factory, const std::vector<DLColumn> &columns, idx_t level, idx_t depth) {
@@ -562,6 +623,7 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 	std::set<int64_t> boolean_columns;
 	std::set<int64_t> double_columns;
 	std::set<int64_t> float_columns;
+	std::set<int64_t> time_zone_columns;
 	std::vector<const DLColumn *> stack;
 	for (auto &column : state->columns) {
 		stack.push_back(&column);
@@ -578,6 +640,9 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 		if (column->type == "float32" || column->type == "float64") {
 			float_columns.insert(column->id);
 		}
+		if (column->type == "timestamptz" || column->type == "timestamptz_ns") {
+			time_zone_columns.insert(column->id);
+		}
 		for (auto &child : column->children) {
 			stack.push_back(&child);
 		}
@@ -589,15 +654,13 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 	auto snapshot_id = data.snapshot_id;
 	// the bucket keys of the committed spec, with the partition values of the files written with it
 	std::map<int64_t, std::map<idx_t, std::optional<std::string>>> partition_values;
-	if (!state->partition_changed && state->partition_id >= 0) {
-		std::string key_indexes;
+	// a column the transaction altered may hash its values otherwise than the committed files did
+	if (!state->partition_changed && !state->schema_version_changed && state->partition_id >= 0) {
 		for (idx_t i = 0; i < state->partition.size(); i++) {
 			auto &field = state->partition[i];
 			auto column = std::find_if(state->columns.begin(), state->columns.end(),
 			                           [&](const DLColumn &c) { return c.id == field.column_id; });
-			// a nested value hashes its text, whose zeros and NaNs keep their sign: it is not folded
-			if (field.transform.rfind("bucket(", 0) != 0 || column == state->columns.end() ||
-			    !column->children.empty()) {
+			if (field.transform.rfind("bucket(", 0) != 0 || column == state->columns.end()) {
 				continue;
 			}
 			BucketKey key;
@@ -610,9 +673,40 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 				continue;
 			}
 			data.bucket_keys.push_back(std::move(key));
-			key_indexes += (key_indexes.empty() ? "" : ", ") + std::to_string(i);
 		}
 		if (!data.bucket_keys.empty()) {
+			// a key whose column had a type that hashes its values otherwise is not folded
+			std::string column_ids;
+			for (auto &key : data.bucket_keys) {
+				column_ids += (column_ids.empty() ? "" : ", ") + std::to_string(key.definition.id);
+			}
+			std::set<int64_t> rehashed;
+			for (auto &row :
+			     transaction.Query(context, "SELECT DISTINCT column_id, column_type FROM "
+			                                "{METADATA_CATALOG}.ducklake_column WHERE table_id = " +
+			                                    std::to_string(state->id) + " AND column_id IN (" + column_ids +
+			                                    ") AND begin_snapshot <= " + std::to_string(state->snapshot))) {
+				auto column_id = GetInt(row[0]);
+				for (auto &key : data.bucket_keys) {
+					if (key.definition.id == column_id &&
+					    BucketHashClass(GetText(row[1])) != BucketHashClass(key.definition.type)) {
+						rehashed.insert(column_id);
+					}
+				}
+			}
+			std::vector<BucketKey> keys;
+			for (auto &key : data.bucket_keys) {
+				if (!rehashed.count(key.definition.id)) {
+					keys.push_back(std::move(key));
+				}
+			}
+			data.bucket_keys = std::move(keys);
+		}
+		if (!data.bucket_keys.empty()) {
+			std::string key_indexes;
+			for (auto &key : data.bucket_keys) {
+				key_indexes += (key_indexes.empty() ? "" : ", ") + std::to_string(key.key_index);
+			}
 			for (auto &row : transaction.Query(
 			         context, "SELECT data_file_id, partition_key_index, partition_value FROM "
 			                  "{METADATA_CATALOG}.ducklake_file_partition_value WHERE table_id = " +
@@ -719,6 +813,17 @@ void DuckLakeTable::BindScan(ScanBindInput &input) {
 						}
 					}
 					stats[stat.first] = value;
+				}
+			}
+			if (time_zone_columns.count(column.first)) {
+				// as the original, a bound without a UTC offset was written before the column had a time zone: local
+				// times change order across daylight saving transitions, so it does not bound the values
+				for (auto bound : {"min", "max"}) {
+					auto entry = stats.find(bound);
+					if (entry != stats.end() && !HasUtcOffset(entry->second)) {
+						stats.erase(entry);
+						widened = true;
+					}
 				}
 			}
 			if (float_columns.count(column.first) && !column.second.count("contains_nan") &&
