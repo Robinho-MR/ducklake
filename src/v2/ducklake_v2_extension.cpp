@@ -627,7 +627,7 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	auto log_type = LogType::Create(factory);
 	log_type.SetName(ducklake_v2::METADATA_LOG_TYPE)
 	    .SetLevel(LogLevel::LOG_DEBUG)
-	    .SetStructuredType(factory.ParseType("STRUCT(catalog VARCHAR, query VARCHAR, elapsed_ms BIGINT)"));
+	    .SetMessageType(factory.ParseType("STRUCT(catalog VARCHAR, query VARCHAR, elapsed_ms BIGINT)"));
 	extension.Register(log_type);
 	ducklake_v2::RegisterInlinedFileSystem(extension);
 	ducklake_v2::RegisterFunctions(extension, factory);
