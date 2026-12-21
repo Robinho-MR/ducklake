@@ -1846,7 +1846,7 @@ bool DuckLakeTransaction::HasChanges() const {
 		}
 	}
 	for (auto &view : catalog->views) {
-		if (view->created != view->dropped || (view->comment_changed && !view->dropped)) {
+		if (view->created != view->dropped || ((view->comment_changed || view->Renamed()) && !view->dropped)) {
 			return true;
 		}
 	}
@@ -2155,9 +2155,12 @@ void DuckLakeTransaction::CheckForConflicts(Context &context, int64_t base_snaps
 		}
 		if (view->dropped) {
 			check(view->id, "dropped_view", "drop view", "dropped it already");
-		} else if (view->comment_changed) {
+		} else if (view->comment_changed || view->Renamed()) {
 			check(view->id, "dropped_view", "alter view", "dropped it");
 			check(view->id, "altered_view", "alter view", "altered it");
+		}
+		if (view->Renamed() && !view->dropped) {
+			check_created(*view->schema, view->name, "view");
 		}
 	}
 }
@@ -2180,7 +2183,7 @@ bool DuckLakeTransaction::IsAppendOnly() const {
 		}
 	}
 	for (auto &view : catalog->views) {
-		if (view->created || view->dropped || view->comment_changed) {
+		if (view->created || view->dropped || view->comment_changed || view->Renamed()) {
 			return false;
 		}
 	}
@@ -2470,7 +2473,7 @@ void DuckLakeTransaction::WriteCommit(Context &context) {
 			changes.push_back("dropped_view:" + std::to_string(view->id));
 			sql += "UPDATE {METADATA_CATALOG}.ducklake_view SET end_snapshot = " + snap +
 			       " WHERE view_id = " + std::to_string(view->id) + " AND end_snapshot IS NULL;\n";
-		} else if (!view->created && !view->dropped && view->committed_name && *view->committed_name != view->name) {
+		} else if (!view->created && !view->dropped && view->Renamed()) {
 			// like the original, a renamed view keeps its id and gets a new row
 			schema_changed = true;
 			changes.push_back("created_view:" + SQLIdentifier(view->schema->name) + "." + SQLIdentifier(view->name));

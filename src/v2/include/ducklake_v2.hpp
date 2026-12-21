@@ -307,6 +307,10 @@ struct DLViewState {
 	std::optional<std::string> committed_name;
 	bool created = false;
 	bool dropped = false;
+
+	bool Renamed() const {
+		return committed_name && *committed_name != name;
+	}
 };
 
 //! A parameter of a macro implementation, as ducklake_macro_parameters stores
